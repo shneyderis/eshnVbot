@@ -290,6 +290,14 @@ const CALL_USAGE = [
 ].join('\n');
 
 const CARD_NOTE = 'Карта в звонок не передаётся: бот попросит прислать ссылку или форму оплаты на почту.';
+// The card parts that were not found in the brief. The agent cannot pay without them, and the
+// owner must learn that before the call, not from the operator.
+function cardGapNote(card) {
+  const missing = [...(card.expiry ? [] : ['срок действия']), ...(card.cvv ? [] : ['CVV'])];
+  if (!missing.length) return '';
+  return `В задании не нашёл у карты: ${missing.join(' и ')}. Если это спросят, оплатить по телефону не выйдет. `
+    + 'Пришли задание ещё раз, карта одной строкой: номер, срок, CVV.';
+}
 const CARD_GONE = 'Данные карты уже стёрты: они хранятся час и только до звонка. Отправь задание с картой ещё раз.';
 
 // Checks the brief, then either asks what is missing or shows the plan with the confirm button.
@@ -353,6 +361,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   plan.warnings = [
     ...(plan.weakModel ? ['План составила запасная, слабая модель: основная не ответила. Проверь его внимательнее.'] : []),
     ...(card && !useCard ? [CARD_NOTE] : []),
+    ...(useCard && cardGapNote(card) ? [cardGapNote(card)] : []),
     ...(options.asIs ? review.blockers.map((q) => `Не уточнено: ${q}`) : []),
     ...review.warnings,
   ];

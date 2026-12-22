@@ -559,6 +559,17 @@ function mockRes() {
   assert.ok(!calls.some((c) => c.url.includes('elevenlabs.io')));
   assert.ok(tgCalls('editMessageText')[0].text.endsWith('Отправь задание с картой ещё раз.'));
 
+  // a card whose code was not found: the plan says so before the call; a full card gets no such line
+  assert.ok(!out[0].includes('В задании не нашёл у карты'));
+  out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь, карта 4111 1111 1111 1111 02/29' });
+  assert.ok(out[0].includes('• В задании не нашёл у карты: CVV. Если это спросят, оплатить по телефону не выйдет.'));
+  assert.ok(!leaked());
+  delete redisKV[cardKeys()[0]];
+  out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь, карта [4111 1111 1111 1111] [срок 02/29] CVV [123]' });
+  assert.ok(out[0].includes('Карта: •••• 1111') && !out[0].includes('В задании не нашёл у карты'));
+  assert.ok(!calls.some((c) => c.url !== 'https://redis.example' && /\[123\]/.test(String(c.opts.body))));
+  delete redisKV[cardKeys()[0]];
+
   // "no card on the phone": the card is dropped and the agent keeps the strict rule
   out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь без карты по телефону, карта 4111 1111 1111 1111 02/29 cvv 123' });
   assert.ok(!out[0].includes('Карта: ••••') && out[0].includes('• Карта в звонок не передаётся'));
@@ -574,6 +585,15 @@ function mockRes() {
   assert.deepStrictEqual(callsLib.redactCards('тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W'),
     { text: 'тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W', found: false, card: null });
   assert.strictEqual(callsLib.redactCards('amex 378282246310005, 04/2028, 1234').text, 'amex [номер карты скрыт], [срок скрыт], [CVV скрыт]');
+  // the parts of a card written in brackets, as a filled-in template
+  const bracketed = callsLib.redactCards('Карта: [4111 1111 1111 1111] [срок 12/31] CVV [427]\nИмя на карте: [Ivan Petrov]');
+  assert.deepStrictEqual(bracketed.card, { number: '4111111111111111', expiry: '12/31', cvv: '427' });
+  assert.strictEqual(bracketed.text, 'Карта: [[номер карты скрыт]] [срок [срок скрыт]] [CVV скрыт]\nИмя на карте: [Ivan Petrov]');
+  assert.strictEqual(callsLib.redactCards('4111 1111 1111 1111 (12/31) (427)').card.cvv, '427');
+  assert.strictEqual(callsLib.redactCards('4111 1111 1111 1111, 12/31, security code: "427"').card.cvv, '427');
+  assert.strictEqual(callsLib.redactCards('4111 1111 1111 1111, 12/31, код безопасности 427').text, '4111 1111 1111 1111, 12/31, [CVV скрыт]'.replace('4111 1111 1111 1111', '[номер карты скрыт]').replace('12/31', '[срок скрыт]'));
+  // a number after the expiry date that is not the code stays: a date, a phone
+  assert.strictEqual(callsLib.redactCards('4111 1111 1111 1111 12/31, поезд 2254 в 8:24').card.cvv, '');
 
   // ---------- /call by name ----------
   const usedWebSearch = () => calls.some((c) => c.url === 'https://api.openai.com/v1/responses');
