@@ -79,11 +79,12 @@ function tg(method, body) {
   });
 }
 
-function sendText(chatId, text, replyTo) {
+function sendText(chatId, text, replyTo, markup) {
   return tg('sendMessage', {
     chat_id: chatId,
     text,
     reply_parameters: replyTo ? { message_id: replyTo, allow_sending_without_reply: true } : undefined,
+    reply_markup: markup,
   });
 }
 
@@ -485,19 +486,69 @@ function isCallBrief(msg, text) {
 }
 
 // Taps on the "Звонить / Отмена" buttons under a call plan.
+const FAILED_NOTE = 'Не удалось начать звонок:';
+const retryButtons = (data) => ({ inline_keyboard: [[
+  { text: '🔁 Перезвонить', callback_data: data },
+  { text: '❌ Отмена', callback_data: 'call:no' },
+]] });
+
+// Dials a plan that is complete (number, task, card and context already in it) and reports
+// on the message with the button. A call that did not start keeps its card and gets a
+// "Перезвонить" button, so one tap tries again.
+async function dial(plan, chatId, message, finish, retryData) {
+  const replyTo = message.reply_to_message && message.reply_to_message.message_id;
+  const keepCard = plan.card && !plan.card.saved ? plan.card : null;
+  try {
+    const conversationId = await calls.startCall(plan, { chatId, replyTo });
+    // If the call does not connect, the same card is needed for the retry (see redial).
+    await calls.saveCard(chatId, conversationId, keepCard);
+    await finish(retryData.startsWith('call:re') ? 'Звоню ещё раз. Итог и расшифровку пришлю сюда.' : 'Звоню. Итог и расшифровку пришлю сюда.');
+  } catch (e) {
+    console.error('startCall failed', e);
+    await calls.saveCard(chatId, retryData.startsWith('call:re:') ? retryData.slice(8) : message.message_id, keepCard);
+    await finish(`${FAILED_NOTE} ${e.message}`, retryButtons(retryData));
+  }
+}
+
+// "Перезвонить" under a call that did not connect: the same call again, from its record.
+async function redial(conversationId, chatId, message, answer, finish) {
+  const log = await calls.loadCallLog(conversationId);
+  if (!log || !log.number || !log.task) {
+    await answer('Нет данных звонка.');
+    await finish('Не нашёл данные этого звонка: они хранятся 30 дней и только при настроенном хранилище. Отправь задание заново.');
+    return;
+  }
+  const plan = { ...log, previous: log.previous || '' };
+  if (plan.cardLast4) {
+    plan.card = plan.cardSaved ? calls.savedCard() : await calls.takeCard(chatId, conversationId);
+    if (!plan.card || plan.card.number.slice(-4) !== plan.cardLast4) {
+      await answer('Нет данных карты.');
+      await finish(CARD_GONE);
+      return;
+    }
+  }
+  await answer('Звоню…');
+  plan.earlier = await calls.loadCallChain(plan.previous);
+  plan.profile = await calls.loadProfile();
+  await dial(plan, chatId, message, finish, `call:re:${conversationId}`);
+}
+
 async function handleCallback(query) {
-  const m = /^call:(go|no|asis)(?::[0-9a-f]{16})?$/.exec(query.data || '');
+  const m = /^call:(go|no|asis|re)(?::([\w-]{1,48}))?$/.exec(query.data || '');
   const message = query.message;
   const answer = (text) => tg('answerCallbackQuery', { callback_query_id: query.id, text }).catch(() => {});
   if (!m || !message || !message.chat) return answer();
   if (!isAdmin(query.from && query.from.id)) return answer('Только для админа.');
 
   const chatId = message.chat.id;
-  const finish = (note) => tg('editMessageText', {
+  // A note from an earlier failed attempt is replaced, not piled up.
+  const body = (message.text || '📞').split(`\n\n${FAILED_NOTE}`)[0];
+  const finish = (note, markup) => tg('editMessageText', {
     chat_id: chatId,
     message_id: message.message_id,
-    text: `${message.text || '📞'}\n\n${note}`.slice(0, 4096),
+    text: `${body}\n\n${note}`.slice(0, 4096),
     link_preview_options: { is_disabled: true },
+    reply_markup: markup,
   }).catch(() => {});
 
   // Taking the buttons away is the lock: Telegram refuses to remove them twice,
@@ -510,6 +561,10 @@ async function handleCallback(query) {
     return answer('Уже обработано.');
   }
 
+  if (m[1] === 're') {
+    await redial(m[2] || '', chatId, message, answer, finish);
+    return;
+  }
   if (m[1] === 'no') {
     await calls.takeCard(chatId, message.message_id); // a cancelled call keeps no card
     await answer('Отменено.');
@@ -553,22 +608,15 @@ async function handleCallback(query) {
     }
   }
   await answer('Звоню…');
-  try {
-    await calls.rememberPlace(plan);
-    // The agent gets the owner's own words next to the planner's task, and everything known
-    // about the earlier calls: no fact depends on the planner having repeated it.
-    const asked = message.reply_to_message;
-    plan.brief = (await calls.loadBrief(chatId, message.message_id))
-      || (asked && asked.text && !(asked.from && asked.from.is_bot) ? calls.redactCards(asked.text).text : '');
-    plan.earlier = await calls.loadCallChain(plan.previous);
-    plan.profile = await calls.loadProfile();
-    const replyTo = message.reply_to_message && message.reply_to_message.message_id;
-    await calls.startCall(plan, { chatId, replyTo });
-    await finish('Звоню. Итог и расшифровку пришлю сюда.');
-  } catch (e) {
-    console.error('startCall failed', e);
-    await finish(`Не удалось начать звонок: ${e.message}`);
-  }
+  await calls.rememberPlace(plan).catch(() => {});
+  // The agent gets the owner's own words next to the planner's task, and everything known
+  // about the earlier calls: no fact depends on the planner having repeated it.
+  const asked = message.reply_to_message;
+  plan.brief = (await calls.loadBrief(chatId, message.message_id))
+    || (asked && asked.text && !(asked.from && asked.from.is_bot) ? calls.redactCards(asked.text).text : '');
+  plan.earlier = await calls.loadCallChain(plan.previous);
+  plan.profile = await calls.loadProfile();
+  await dial(plan, chatId, message, finish, 'call:go');
 }
 
 const PROFILE_USAGE = [

@@ -53,6 +53,13 @@ async function remember(data, to, fields, messages) {
   }
 }
 
+// One tap dials the same call again from its record (see redial in telegram.js).
+function redialButton(data) {
+  const id = data.conversation_id;
+  if (!id || !/^[\w-]{1,48}$/.test(id)) return undefined;
+  return { inline_keyboard: [[{ text: '🔁 Перезвонить', callback_data: `call:re:${id}` }]] };
+}
+
 async function onTranscript(data) {
   const to = destination(data);
   if (!to) return;
@@ -60,12 +67,14 @@ async function onTranscript(data) {
   const text = calls.formatTranscript(data.transcript);
   if (!calls.heardAnyone(data.transcript)) {
     const note = 'Собеседника не было слышно: возможно, автоответчик, меню или трубку сразу положили.';
-    const first = await bot.sendText(to.chatId, `${head}\n${note}`, to.replyTo);
+    const first = await bot.sendText(to.chatId, `${head}\n${note}`, to.replyTo, redialButton(data));
     const rest = text ? await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo) : [];
     await remember(data, to, { summary: note, transcript: text }, [first, rest[0]]);
     return;
   }
   // The goal for the report is the full task saved at the start; the one echoed by ElevenLabs is cut.
+  // The call took place: a card kept for a retry is not needed any more.
+  await calls.takeCard(to.chatId, data.conversation_id);
   const started = await calls.loadCallLog(data.conversation_id);
   const summary = await calls.report(bot.chat, (started && started.task) || to.task, text);
   const reported = await bot.sendLong(to.chatId, `${head}\n\n${summary}\n\nПерезвонить с поправкой: ответь на это сообщение.`, to.replyTo);
@@ -79,7 +88,7 @@ async function onFailure(data) {
   if (!to) return;
   const number = to.number || ((data.metadata || {}).body || {}).to_number || '';
   const reason = calls.failureText(data);
-  const sent = await bot.sendText(to.chatId, `📞 Не дозвонился${number ? ` на ${number}` : ''}: ${reason}.`, to.replyTo);
+  const sent = await bot.sendText(to.chatId, `📞 Не дозвонился${number ? ` на ${number}` : ''}: ${reason}.`, to.replyTo, redialButton(data));
   await remember(data, { ...to, number }, { summary: `Не дозвонился: ${reason}.` }, [sent]);
 }
 
