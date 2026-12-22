@@ -90,6 +90,7 @@ const redisBanned = new Set();
 const redisKV = {}; // plain keys used by /call
 let tgMessageId = 1000; // ids of the messages the mocked Telegram "sends"
 let planned = []; // what the mocked planner was asked: { system, user }
+let strongModelDown = false; // the strong planning model is not available to this key
 function fakeRedis([cmd, key, ...args]) {
   const redisUsers = redisHashes[key] || {};
   switch (cmd) {
@@ -151,6 +152,14 @@ global.fetch = async (url, opts = {}) => {
       const img = body.messages[1].content.find((c) => c.type === 'image_url');
       assert.ok(img.image_url.url.startsWith('data:image/jpeg;base64,'));
       return json({ choices: [{ message: { content: img.image_url.url.endsWith('AQID') ? 'Текст с картинки' : 'NO_TEXT' } }] });
+    }
+    const thinking = /^(You check a brief|You prepare a phone call|Report on a phone call)/.test(body.messages[0].content);
+    if (thinking && body.model === 'gpt-5.6-sol') {
+      // the thinking part of a call runs on the strong model, without a temperature
+      assert.ok(!('temperature' in body) && body.reasoning_effort === 'low');
+      if (strongModelDown) return { ok: false, status: 404, text: async () => 'model not found', json: async () => ({}) };
+    } else if (thinking) {
+      assert.ok(strongModelDown && body.model === 'gpt-4o-mini' && body.temperature === 0);
     }
     if (body.messages[0].content.startsWith('Report on a phone call')) {
       assert.ok(body.messages[1].content.includes('Собеседник: Sí, mañana a las 10.'));
@@ -457,6 +466,14 @@ function mockRes() {
   assert.deepStrictEqual(out, ['Пришли голосовое, аудиофайл, видео или картинку с текстом.']);
   out = await send({ id: 1 }, { text: 'зачем ?' });
   assert.deepStrictEqual(out, ['Пришли голосовое, аудиофайл, видео или картинку с текстом.']);
+
+  // the strong model is not available: the call is still planned, and the plan says by what
+  strongModelDown = true;
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
+  assert.ok(out[0].includes('Номер: +34931234567') && out[0].includes('• План составила запасная, слабая модель'));
+  strongModelDown = false;
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
+  assert.ok(!out[0].includes('запасная'));
 
   // ---------- check before the plan ----------
   const fromBot = (id, text) => ({ message_id: id, from: { id: 99, is_bot: true }, text });

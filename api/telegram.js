@@ -351,6 +351,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   const useCard = Boolean(card) && plan.cardAllowed !== false;
   plan.cardLast4 = useCard ? card.number.slice(-4) : '';
   plan.warnings = [
+    ...(plan.weakModel ? ['План составила запасная, слабая модель: основная не ответила. Проверь его внимательнее.'] : []),
     ...(card && !useCard ? [CARD_NOTE] : []),
     ...(options.asIs ? review.blockers.map((q) => `Не уточнено: ${q}`) : []),
     ...review.warnings,
