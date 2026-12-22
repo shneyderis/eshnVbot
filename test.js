@@ -88,6 +88,8 @@ const unlocked = new Set(); // plan messages whose buttons were already removed
 const redisHashes = { users: {}, contacts: {} };
 const redisBanned = new Set();
 const redisKV = {}; // plain keys used by /call
+let tgMessageId = 1000; // ids of the messages the mocked Telegram "sends"
+let planned = []; // what the mocked planner was asked: { system, user }
 function fakeRedis([cmd, key, ...args]) {
   const redisUsers = redisHashes[key] || {};
   switch (cmd) {
@@ -117,7 +119,8 @@ global.fetch = async (url, opts = {}) => {
     return json({ result: fakeRedis(JSON.parse(opts.body)) });
   }
   if (url.includes('/getFile')) return json({ ok: true, result: { file_path: 'documents/file_0.opus' } });
-  if (url.includes('/sendMessage') || url.includes('/sendChatAction') || url.includes('/setMyCommands')) return json({ ok: true, result: {} });
+  if (url.includes('/sendMessage')) return json({ ok: true, result: { message_id: ++tgMessageId } });
+  if (url.includes('/sendChatAction') || url.includes('/setMyCommands')) return json({ ok: true, result: {} });
   if (url.includes('/answerCallbackQuery') || url.includes('/editMessageText')) return json({ ok: true, result: {} });
   if (url.includes('/editMessageReplyMarkup')) {
     // like Telegram: removing buttons that are already gone is an error
@@ -154,7 +157,17 @@ global.fetch = async (url, opts = {}) => {
       return json({ choices: [{ message: { content: 'Итог: цель достигнута.\n- Запись на завтра, 10:00' } }] });
     }
     assert.deepStrictEqual(body.response_format, { type: 'json_object' });
+    if (body.messages[0].content.startsWith('You check a brief')) {
+      const user = body.messages[1].content;
+      // a ticket without a date is the gap the reviewer must catch
+      const noDate = user.includes('билет') && !user.includes('Уточнение:');
+      return json({ choices: [{ message: { content: JSON.stringify({
+        blockers_ru: noDate ? ['На какую дату билет?'] : [],
+        warnings_ru: ['дата рождения'],
+      }) } }] });
+    }
     if (body.messages[0].content.startsWith('You prepare a phone call')) {
+      planned.push({ system: body.messages[0].content, user: body.messages[1].content });
       const noNumber = !/\d{3}/.test(body.messages[1].content);
       const byName = body.messages[1].content.includes('Disfrutar');
       return json({ choices: [{ message: { content: JSON.stringify({
@@ -162,7 +175,7 @@ global.fetch = async (url, opts = {}) => {
         to_number: noNumber ? '' : '+34 931 234 567', language: 'es', language_name_ru: 'испанский', language_name_en: 'Spanish',
         callee_ru: 'клиника', goal_ru: 'Записаться к терапевту на завтра утром.',
         first_message: 'Hola, soy un asistente de IA y llamo de parte de Eugene.',
-        task: 'Book a GP appointment for tomorrow morning.', missing_ru: ['дата рождения'],
+        task: 'Book a GP appointment for tomorrow morning.',
       }) } }] });
     }
     const target = /Target language: (\w+)\./.exec(body.messages[0].content)[1];
@@ -377,7 +390,9 @@ function mockRes() {
   assert.ok(override.prompt.prompt.includes('Never give or take payment card details'));
   assert.deepStrictEqual(dialBody.conversation_initiation_client_data.dynamic_variables, {
     tg_chat_id: '1', tg_reply_to: '5', call_number: '+34931234567', call_task: 'Book a GP appointment for tomorrow morning.',
+    call_language: 'es',
   });
+  assert.ok(override.prompt.prompt.includes('Do not accept any alternative') && !override.prompt.prompt.includes('# Earlier call'));
   assert.ok(tgCalls('editMessageText')[0].text.endsWith('Звоню. Итог и расшифровку пришлю сюда.'));
 
   // second tap on the same message does not dial again
@@ -441,6 +456,56 @@ function mockRes() {
   out = await send({ id: 1 }, { text: 'зачем ?' });
   assert.deepStrictEqual(out, ['Пришли голосовое, аудиофайл, видео или картинку с текстом.']);
 
+  // ---------- check before the plan ----------
+  const fromBot = (id, text) => ({ message_id: id, from: { id: 99, is_bot: true }, text });
+  out = await send({ id: 1 }, { text: '/call +34931234567 купи билет на поезд на 8.24' });
+  assert.ok(out.length === 1 && out[0].startsWith('⚠️ Перед звонком нужно уточнить:\n1. На какую дату билет?'));
+  assert.ok(out[0].endsWith('Задание как есть:\n+34931234567 купи билет на поезд на 8.24'));
+  assert.deepStrictEqual(tgCalls('sendMessage')[0].reply_markup.inline_keyboard[0].map((b) => b.callback_data), ['call:asis', 'call:no']);
+  const question = out[0];
+
+  // the answer is added to the brief, and now there is a plan; the old question loses its buttons
+  planned = [];
+  out = await send({ id: 1 }, { text: '23 декабря', reply_to_message: fromBot(700, question) });
+  assert.ok(out[0].startsWith('📞 Позвонить?') && hasPlan());
+  assert.strictEqual(planned[0].user, '+34931234567 купи билет на поезд на 8.24\n\nУточнение: 23 декабря');
+  assert.strictEqual(tgCalls('editMessageReplyMarkup')[0].message_id, 700);
+
+  // the answer can be a voice note
+  spoken = 'На двадцать третье декабря.\n';
+  out = await send({ id: 1 }, { voice: { file_id: 'v' }, reply_to_message: fromBot(701, question) });
+  assert.strictEqual(out[0], '🎤 На двадцать третье декабря.');
+  assert.ok(out[1].startsWith('📞 Позвонить?'));
+  spoken = 'Привет, это тест.\n';
+
+  // "show the plan as it is": the open question becomes a note on the plan
+  await press({ id: 1 }, 'call:asis', question);
+  out = tgCalls('sendMessage').map((m) => m.text);
+  assert.ok(out[0].startsWith('📞 Позвонить?') && out[0].includes('• Не уточнено: На какую дату билет?') && hasPlan());
+  assert.ok(!calls.some((c) => c.url.includes('elevenlabs.io')));
+
+  // somebody else's reply to a question is not an answer
+  out = await send({ id: 42 }, { text: '23 декабря', reply_to_message: fromBot(702, question) });
+  assert.deepStrictEqual(out, ['Пришли голосовое, аудиофайл, видео или картинку с текстом.']);
+
+  // a reply to a plan redoes it with the correction
+  planned = [];
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
+  out = await send({ id: 1 }, { text: 'не утром, а после 16:00', reply_to_message: fromBot(703, out[0]) });
+  assert.ok(out[0].startsWith('📞 Позвонить?'));
+  assert.ok(planned[1].user.startsWith('Позвонить на +34931234567 (клиника).\nBook a GP appointment for tomorrow morning.'));
+  assert.ok(planned[1].user.endsWith('Поправка: не утром, а после 16:00'));
+
+  // card details never reach the models or the chat
+  out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь, карта 4111 1111 1111 1111 02/29 cvv 123' });
+  assert.ok(out[0].includes('• Данные карты в звонок не передаются'));
+  assert.ok(!calls.some((c) => /4111|02\/29|cvv 123/.test(String(c.opts.body))));
+  assert.ok(planned[2].user.includes('[номер карты скрыт] [срок скрыт] [CVV скрыт]'));
+  assert.deepStrictEqual(callsLib.redactCards('тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W'),
+    { text: 'тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W', found: false });
+  assert.strictEqual(callsLib.redactCards('5555 5555 5555 4444\n12/27\n321').text, '[номер карты скрыт]\n12/27\n321');
+  assert.strictEqual(callsLib.redactCards('amex 378282246310005, 04/2028, 1234').text, 'amex [номер карты скрыт], [срок скрыт], [CVV скрыт]');
+
   // ---------- /call by name ----------
   const usedWebSearch = () => calls.some((c) => c.url === 'https://api.openai.com/v1/responses');
   out = await send({ id: 1 }, { text: '/call позвони в ресторан Disfrutar в Барселоне, стол на двоих' });
@@ -502,6 +567,9 @@ function mockRes() {
   hooked = await hook(done);
   assert.strictEqual(hooked.status, 200);
   assert.strictEqual(hooked.texts.length, 2);
+  const reportId = tgMessageId - 1; // the report, then the transcript
+  const reportText = hooked.texts[0];
+  assert.ok(reportText.endsWith('Перезвонить с поправкой: ответь на это сообщение.'));
   assert.ok(hooked.texts[0].startsWith('📞 Звонок на +34931234567 завершён, 1:15.') && hooked.texts[0].includes('Итог: цель достигнута.'));
   assert.ok(hooked.texts[1].startsWith('🎤 Бот: Hola') && hooked.texts[1].includes('Собеседник: Sí, mañana a las 10.'));
   assert.strictEqual(tgCalls('sendMessage')[0].chat_id, '1');
@@ -523,12 +591,73 @@ function mockRes() {
   assert.ok(hooked.texts[0].startsWith('📞 Звонок завершён, 1:15.'));
 
   // call never connected
-  hooked = await hook({ type: 'call_initiation_failure', event_timestamp: 1, data: { agent_id: 'agent_1', conversation_id: 'conv_1',
+  hooked = await hook({ type: 'call_initiation_failure', event_timestamp: 1, data: { agent_id: 'agent_1', conversation_id: 'conv_busy',
     failure_reason: 'busy', metadata: { type: 'sip', body: { to_number: '+34931234567', sip_status_code: 486, sip_status: 'Busy here' } } } });
   assert.deepStrictEqual(hooked.texts, ['📞 Не дозвонился на +34931234567: занято (SIP 486 Busy here).']);
 
+  // ---------- follow-up call: a reply to the result ----------
+  // the log keeps the full task from the start of the call and what the webhook added
+  const log = JSON.parse(redisKV['calllog:conv_1']);
+  assert.strictEqual(log.task, 'Book a GP appointment for tomorrow morning.');
+  assert.ok(log.summary.includes('Запись на завтра') && log.transcript.includes('Собеседник: Sí, mañana a las 10.'));
+
+  planned = [];
+  out = await send({ id: 1 }, { text: 'скажи, что в 10 не могу, пусть будет 12:00', reply_to_message: fromBot(reportId, reportText) });
+  assert.ok(out[0].startsWith('📞 Позвонить?') && hasPlan());
+  // the number is the one that was called, though the reply does not name it
+  assert.ok(out[0].includes('Номер: +34931234567') && out[0].includes('Продолжение звонка: conv_1'));
+  assert.strictEqual(planned[0].user, 'скажи, что в 10 не могу, пусть будет 12:00');
+  assert.ok(planned[0].system.includes('# Earlier call to the same number'));
+  assert.ok(planned[0].system.includes('Book a GP appointment for tomorrow morning.') && planned[0].system.includes('Собеседник: Sí, mañana a las 10.'));
+
+  // confirmed: the agent knows what was said on the earlier call
+  await press({ id: 1 }, 'call:go', out[0]);
+  const again = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body);
+  assert.strictEqual(again.to_number, '+34931234567');
+  const againPrompt = again.conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
+  assert.ok(againPrompt.includes('# Earlier call') && againPrompt.includes('Собеседник: Sí, mañana a las 10.'));
+  assert.strictEqual(JSON.parse(redisKV[`calllog:conv_${dialed}`]).previous, 'conv_1');
+
+  // a reply to the transcript message of that call works the same way, also with /call and by voice
+  out = await send({ id: 1 }, { text: 'перезвони и перенеси на среду', reply_to_message: fromBot(reportId + 1, '🎤 Бот: Hola') });
+  assert.ok(out[0].includes('Продолжение звонка: conv_1'));
+  out = await send({ id: 1 }, { text: '/call перенеси на среду', reply_to_message: fromBot(reportId, reportText) });
+  assert.ok(out[0].includes('Продолжение звонка: conv_1'));
+  spoken = 'Перенеси на среду.\n';
+  out = await send({ id: 1 }, { voice: { file_id: 'v' }, reply_to_message: fromBot(reportId, reportText) });
+  assert.ok(out[0] === '🎤 Перенеси на среду.' && out[1].includes('Продолжение звонка: conv_1'));
+  spoken = 'Привет, это тест.\n';
+
+  // an ordinary transcribed voice note is not a call: a reply to it is nothing special
+  out = await send({ id: 1 }, { text: 'перенеси на среду', reply_to_message: fromBot(5, '🎤 Привет, это тест.') });
+  assert.deepStrictEqual(out, ['Пришли голосовое, аудиофайл, видео или картинку с текстом.']);
+  // and only the admin can follow up
+  out = await send({ id: 42 }, { text: 'перенеси на среду', reply_to_message: fromBot(reportId, reportText) });
+  assert.deepStrictEqual(out, ['Пришли голосовое, аудиофайл, видео или картинку с текстом.']);
+
+  // a follow-up that lacks something is asked about first, and the answer keeps the earlier call
+  out = await send({ id: 1 }, { text: 'купи ещё билет', reply_to_message: fromBot(reportId, reportText) });
+  assert.ok(out[0].startsWith('⚠️ Перед звонком') && out[0].includes('Продолжение звонка: conv_1\nЗадание как есть:\nкупи ещё билет'));
+  out = await send({ id: 1 }, { text: 'на 23 декабря', reply_to_message: fromBot(710, out[0]) });
+  assert.ok(out[0].startsWith('📞 Позвонить?') && out[0].includes('Продолжение звонка: conv_1'));
+
+  // a call that never connected can be retried by a reply
+  const failedId = tgMessageId + 1;
+  hooked = await hook({ type: 'call_initiation_failure', event_timestamp: 1, data: { agent_id: 'agent_1', conversation_id: `conv_${dialed}`,
+    failure_reason: 'no-answer', metadata: { type: 'sip', body: { to_number: '+34931234567' } } } });
+  planned = [];
+  out = await send({ id: 1 }, { text: 'попробуй ещё раз', reply_to_message: fromBot(failedId, hooked.texts[0]) });
+  assert.ok(out[0].includes('Номер: +34931234567') && out[0].includes(`Продолжение звонка: conv_${dialed}`));
+  assert.ok(planned[0].system.includes('Не дозвонился: не ответили.'));
+
   // ---------- the store is down (archived database): calls still work ----------
   redisDown = true;
+  // a follow-up then works from the result message alone: number from its first line, summary from its text
+  planned = [];
+  out = await send({ id: 1 }, { text: 'пусть будет 12:00', reply_to_message: fromBot(reportId, reportText) });
+  assert.ok(out[0].includes('Номер: +34931234567') && !out[0].includes('Продолжение звонка: conv'));
+  assert.ok(planned[0].user.startsWith('Продолжение звонка на +34931234567.\nЧто было на прошлом звонке:'));
+  assert.ok(planned[0].user.includes('Итог: цель достигнута.') && planned[0].user.endsWith('Новое: пусть будет 12:00'));
   out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
   assert.ok(out[0].includes('Номер: +34931234567') && hasPlan());
   await press({ id: 1 }, 'call:go', out[0]);

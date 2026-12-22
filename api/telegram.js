@@ -171,6 +171,7 @@ const ADMIN_HELP = [
   '/ban <id> — удалить и заблокировать',
   '/unban <id> — разблокировать',
   '/call <задание> — позвонить за меня. Можно без команды: текстом или голосовым, которое начинается со слова «позвони».',
+  '  Если в задании не хватает важного (например, даты), сначала спрошу. Ответ на итог звонка — перезвон с поправкой.',
   '  С номером: /call +34931234567 запиши меня к терапевту на следующую неделю, утром',
   '  По названию: /call позвони в ресторан Disfrutar в Барселоне, стол на двоих в пятницу в 21:00',
   '/contacts — номера, которые бот запомнил',
@@ -284,24 +285,53 @@ const CALL_USAGE = [
   '',
   'Или без команды: напиши или наговори сообщение, которое начинается со слова «позвони».',
   'Или ответь командой /call на сообщение с заданием.',
+  '',
+  'Перезвонить с поправкой: ответь текстом или голосом на итог звонка.',
 ].join('\n');
 
-// "/call <brief>": plan the call and ask for confirmation. Nothing is dialed here.
-async function handleCall(msg, arg) {
+const CARD_NOTE = 'Данные карты в звонок не передаются: бот попросит прислать ссылку или форму оплаты на почту.';
+
+// Checks the brief, then either asks what is missing or shows the plan with the confirm button.
+// Nothing is dialed here. `previous` is the earlier call when this one is a follow-up.
+async function proposeCall(msg, rawBrief, previous, options = {}) {
   const chatId = msg.chat.id;
-  const missing = calls.missingConfig();
-  if (missing.length) {
-    await sendText(chatId, `Звонки не настроены. Не хватает: ${missing.join(', ')}.`);
-    return;
-  }
-  const replied = msg.reply_to_message && msg.reply_to_message.text;
-  const brief = [arg.trim(), replied ? stripPrefix(replied) : ''].filter(Boolean).join('\n');
-  if (!brief) {
-    await sendText(chatId, CALL_USAGE);
-    return;
-  }
+  // Card details stop here: neither the models nor the chat get them back.
+  const { text: brief, found: cardHidden } = calls.redactCards(rawBrief);
   await tg('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
-  const plan = await calls.resolveNumber(await calls.planCall(chat, brief), brief);
+  const [review, planned] = await Promise.all([
+    // A failed check must not stop a call: the plan is still shown and confirmed by hand.
+    calls.reviewBrief(chat, brief, previous).catch((e) => {
+      console.error('reviewBrief failed', e);
+      return { blockers: [], warnings: [] };
+    }),
+    calls.planCall(chat, brief, previous),
+  ]);
+  const reply = { message_id: msg.message_id, allow_sending_without_reply: true };
+  const previousId = (previous && previous.conversationId) || '';
+
+  if (review.blockers.length && !options.asIs) {
+    // The brief is kept in this message: the answer to it is merged with calls.parseQuestion().
+    await tg('sendMessage', {
+      chat_id: chatId,
+      text: calls.questionMessage(review, brief, previousId).slice(0, 4000),
+      reply_parameters: reply,
+      link_preview_options: { is_disabled: true },
+      reply_markup: { inline_keyboard: [[
+        { text: 'Показать план как есть', callback_data: 'call:asis' },
+        { text: '❌ Отмена', callback_data: 'call:no' },
+      ]] },
+    });
+    return;
+  }
+
+  let plan = planned;
+  // A follow-up goes to the number that was called, whatever the planner made of the reply.
+  if (previous && previous.number) plan = { ...plan, number: previous.number, numberSource: 'brief' };
+  // The reply is written in the owner's language, not the callee's: keep the language that was spoken.
+  if (previous && previous.language) {
+    plan = { ...plan, language: previous.language, languageRu: previous.languageRu || plan.languageRu };
+  }
+  plan = await calls.resolveNumber(plan, brief);
   if (!plan.number) {
     const what = plan.placeName ? `Не нашёл номер для «${plan.placeName}».` : 'Не нашёл номер.';
     await sendText(chatId, `${what} Укажи его в международном формате, например +34931234567.`, msg.message_id);
@@ -311,17 +341,117 @@ async function handleCall(msg, arg) {
     await sendText(chatId, 'Не понял, что нужно сказать. Опиши задание подробнее.', msg.message_id);
     return;
   }
+  plan.previous = previousId;
+  plan.warnings = [
+    ...(cardHidden ? [CARD_NOTE] : []),
+    ...(options.asIs ? review.blockers.map((q) => `Не уточнено: ${q}`) : []),
+    ...review.warnings,
+  ];
   // The plan is kept in this message: the button handler reads it back with calls.parsePlan().
   await tg('sendMessage', {
     chat_id: chatId,
     text: calls.planSummary(plan).slice(0, 4000),
-    reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
+    reply_parameters: reply,
     link_preview_options: { is_disabled: true },
     reply_markup: { inline_keyboard: [[
       { text: '✅ Звонить', callback_data: 'call:go' },
       { text: '❌ Отмена', callback_data: 'call:no' },
     ]] },
   });
+}
+
+// Which of the bot's call messages this message replies to: 'question', 'plan', 'result' or ''.
+async function callReplyKind(msg) {
+  const replied = msg.reply_to_message;
+  if (!replied || !replied.text || !(replied.from && replied.from.is_bot)) return '';
+  const kind = calls.replyKind(replied.text);
+  if (kind) return kind;
+  // The transcript of a call looks like any transcribed voice note; the store knows it is a call.
+  if (replied.text.startsWith('🎤') && (await calls.linkedCall(msg.chat.id, replied.message_id))) return 'result';
+  return '';
+}
+
+// Without the call log the result message is all that is known about the earlier call:
+// its text goes into the brief, so it also survives a question round.
+function followUpBrief(previous, text) {
+  return [
+    `Продолжение звонка${previous.number ? ` на ${previous.number}` : ''}.`,
+    previous.summary ? `Что было на прошлом звонке:\n${previous.summary.slice(0, 1500)}` : '',
+    `Новое: ${text}`,
+  ].filter(Boolean).join('\n');
+}
+
+// A reply (text or voice) to one of the bot's call messages:
+// - to a question: the answer is added to the brief and the check runs again;
+// - to a plan: the plan is redone with the correction;
+// - to a result: a follow-up call that knows what happened on the earlier one.
+async function handleCallReply(msg, text, kind) {
+  const chatId = msg.chat.id;
+  const missing = calls.missingConfig();
+  if (missing.length) {
+    await sendText(chatId, `Звонки не настроены. Не хватает: ${missing.join(', ')}.`);
+    return;
+  }
+  const replied = msg.reply_to_message;
+  // The old question or plan is replaced by a new one: its buttons go away.
+  const retire = () => tg('editMessageReplyMarkup', {
+    chat_id: chatId, message_id: replied.message_id, reply_markup: { inline_keyboard: [] },
+  }).catch(() => {});
+
+  if (kind === 'question') {
+    const asked = calls.parseQuestion(replied.text);
+    if (!asked) {
+      await sendText(chatId, 'Не смог прочитать задание. Отправь /call ещё раз.', msg.message_id);
+      return;
+    }
+    await retire();
+    const previous = await calls.loadCallLog(asked.previousId);
+    await proposeCall(msg, `${asked.brief}\n\nУточнение: ${text}`, previous);
+    return;
+  }
+  if (kind === 'plan') {
+    const plan = calls.parsePlan(replied.text);
+    if (!plan) {
+      await sendText(chatId, 'Не смог прочитать план. Отправь /call ещё раз.', msg.message_id);
+      return;
+    }
+    await retire();
+    const previous = await calls.loadCallLog(plan.previous);
+    const brief = [
+      `Позвонить на ${plan.number}${plan.callee ? ` (${plan.callee})` : ''}.`,
+      plan.task,
+      '',
+      `Поправка: ${text}`,
+    ].join('\n');
+    await proposeCall(msg, brief, previous);
+    return;
+  }
+  const previous = await calls.previousFromResult(chatId, replied);
+  if (previous.conversationId) await proposeCall(msg, text, previous);
+  else await proposeCall(msg, followUpBrief(previous, text), previous.number ? { number: previous.number } : null);
+}
+
+// "/call <brief>": check and plan the call, then ask for confirmation.
+async function handleCall(msg, arg) {
+  const chatId = msg.chat.id;
+  const missing = calls.missingConfig();
+  if (missing.length) {
+    await sendText(chatId, `Звонки не настроены. Не хватает: ${missing.join(', ')}.`);
+    return;
+  }
+  // "/call <correction>" as a reply to a call message works like a plain reply to it.
+  const kind = arg.trim() ? await callReplyKind(msg) : '';
+  if (kind) {
+    await handleCallReply(msg, arg.trim(), kind);
+    return;
+  }
+  const replied = msg.reply_to_message && msg.reply_to_message.text;
+  const brief = [arg.trim(), replied ? stripPrefix(replied) : ''].filter(Boolean).join('\n');
+  if (!brief) {
+    await sendText(chatId, CALL_USAGE);
+    return;
+  }
+  await proposeCall(msg, brief, null);
 }
 
 // A voice note the admin records himself and starts with "позвони…" is a call brief: no /call needed.
@@ -335,7 +465,7 @@ function isCallBrief(msg, text) {
 
 // Taps on the "Звонить / Отмена" buttons under a call plan.
 async function handleCallback(query) {
-  const m = /^call:(go|no)(?::[0-9a-f]{16})?$/.exec(query.data || '');
+  const m = /^call:(go|no|asis)(?::[0-9a-f]{16})?$/.exec(query.data || '');
   const message = query.message;
   const answer = (text) => tg('answerCallbackQuery', { callback_query_id: query.id, text }).catch(() => {});
   if (!m || !message || !message.chat) return answer();
@@ -364,6 +494,23 @@ async function handleCallback(query) {
     await finish('Отменено.');
     return;
   }
+  if (m[1] === 'asis') {
+    // "Show the plan as it is": the open questions become notes on the plan.
+    const asked = calls.parseQuestion(message.text);
+    if (!asked) {
+      await answer('Не смог прочитать задание.');
+      await finish('Не смог прочитать задание. Отправь /call ещё раз.');
+      return;
+    }
+    await answer('Готовлю план…');
+    try {
+      await proposeCall(message, asked.brief, await calls.loadCallLog(asked.previousId), { asIs: true });
+    } catch (e) {
+      console.error('proposeCall failed', e);
+      await sendText(chatId, `Ошибка: ${e.message}`, message.message_id);
+    }
+    return;
+  }
   const plan = calls.parsePlan(message.text);
   if (!plan) {
     await answer('Не смог прочитать план.');
@@ -373,6 +520,12 @@ async function handleCallback(query) {
   await answer('Звоню…');
   try {
     await calls.rememberPlace(plan);
+    // A follow-up call gets what was said on the earlier one.
+    const earlier = await calls.loadCallLog(plan.previous);
+    if (earlier) {
+      plan.previousSummary = earlier.summary || '';
+      plan.previousTranscript = earlier.transcript || '';
+    }
     const replyTo = message.reply_to_message && message.reply_to_message.message_id;
     await calls.startCall(plan, { chatId, replyTo });
     await finish('Звоню. Итог и расшифровку пришлю сюда.');
@@ -508,9 +661,11 @@ async function deliver(chatId, text, replyTo, icon) {
 
 async function sendLong(chatId, text, replyTo) {
   const parts = chunk(text);
+  const sent = [];
   for (let i = 0; i < parts.length; i++) {
-    await sendText(chatId, parts[i], i === 0 ? replyTo : undefined);
+    sent.push(await sendText(chatId, parts[i], i === 0 ? replyTo : undefined));
   }
+  return sent;
 }
 
 async function replyWithTranslation(chatId, text, target, replyTo) {
@@ -610,6 +765,12 @@ async function handleMessage(msg) {
   const file = pickFile(msg);
   if (!file) {
     if (!msg.text) return;
+    // A reply to the bot's question, plan or call result continues that call.
+    const replyKind = isAdmin(userId) && !incoming.startsWith('/') ? await callReplyKind(msg) : '';
+    if (replyKind) {
+      await handleCallReply(msg, incoming, replyKind);
+      return;
+    }
     // The admin can also just write "позвони в ..." without /call, the same way as by voice.
     if (isAdmin(userId) && !msg.forward_origin && !msg.forward_date
       && CALL_TRIGGER.test(incoming) && !calls.missingConfig().length) {
@@ -636,9 +797,16 @@ async function handleMessage(msg) {
     await sendText(chatId, 'Не удалось распознать речь.', msg.message_id);
     return;
   }
+  // A voice reply to the bot's question, plan or call result continues that call.
+  const voiceReplyKind = isAdmin(userId) && !msg.forward_origin && !msg.forward_date ? await callReplyKind(msg) : '';
+  if (voiceReplyKind) {
+    await sendLong(chatId, `🎤 ${calls.redactCards(text).text}`, msg.message_id);
+    await handleCallReply(msg, text, voiceReplyKind);
+    return;
+  }
   if (isCallBrief(msg, text)) {
     // Show what was heard, then the plan with the confirm button. Nothing is dialed without the tap.
-    await sendLong(chatId, `🎤 ${text}`, msg.message_id);
+    await sendLong(chatId, `🎤 ${calls.redactCards(text).text}`, msg.message_id);
     await handleCall(msg, text);
     return;
   }
