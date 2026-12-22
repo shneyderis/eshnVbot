@@ -90,6 +90,7 @@ const redisBanned = new Set();
 const redisKV = {}; // plain keys used by /call
 let tgMessageId = 1000; // ids of the messages the mocked Telegram "sends"
 let planned = []; // what the mocked planner was asked: { system, user }
+let strongModelDown = false; // the strong planning model is not available to this key
 function fakeRedis([cmd, key, ...args]) {
   const redisUsers = redisHashes[key] || {};
   switch (cmd) {
@@ -152,6 +153,14 @@ global.fetch = async (url, opts = {}) => {
       assert.ok(img.image_url.url.startsWith('data:image/jpeg;base64,'));
       return json({ choices: [{ message: { content: img.image_url.url.endsWith('AQID') ? 'Текст с картинки' : 'NO_TEXT' } }] });
     }
+    const thinking = /^(You check a brief|You prepare a phone call|Report on a phone call)/.test(body.messages[0].content);
+    if (thinking && body.model === 'gpt-5.6-sol') {
+      // the thinking part of a call runs on the strong model, without a temperature
+      assert.ok(!('temperature' in body) && body.reasoning_effort === 'low');
+      if (strongModelDown) return { ok: false, status: 404, text: async () => 'model not found', json: async () => ({}) };
+    } else if (thinking) {
+      assert.ok(strongModelDown && body.model === 'gpt-4o-mini' && body.temperature === 0);
+    }
     if (body.messages[0].content.startsWith('Report on a phone call')) {
       assert.ok(body.messages[1].content.includes('Собеседник: Sí, mañana a las 10.'));
       return json({ choices: [{ message: { content: 'Итог: цель достигнута.\n- Запись на завтра, 10:00' } }] });
@@ -176,6 +185,8 @@ global.fetch = async (url, opts = {}) => {
         callee_ru: 'клиника', goal_ru: 'Записаться к терапевту на завтра утром.',
         first_message: 'Hola, soy un asistente de IA y llamo de parte de Eugene.',
         task: 'Book a GP appointment for tomorrow morning.',
+        card_allowed: !body.messages[1].content.includes('без карты'),
+        limits_ru: body.messages[1].content.includes('рамки') ? ['время: с 9 до 12 (по умолчанию)', 'если ничего нет: вернуться с вариантами'] : [],
       }) } }] });
     }
     const target = /Target language: (\w+)\./.exec(body.messages[0].content)[1];
@@ -392,7 +403,7 @@ function mockRes() {
     tg_chat_id: '1', tg_reply_to: '5', call_number: '+34931234567', call_task: 'Book a GP appointment for tomorrow morning.',
     call_language: 'es',
   });
-  assert.ok(override.prompt.prompt.includes('Use judgment the way a sensible personal assistant would') && !override.prompt.prompt.includes('# Earlier call'));
+  assert.ok(override.prompt.prompt.includes('inside them you decide on your own') && !override.prompt.prompt.includes('# Earlier call'));
   assert.ok(tgCalls('editMessageText')[0].text.endsWith('Звоню. Итог и расшифровку пришлю сюда.'));
 
   // second tap on the same message does not dial again
@@ -456,6 +467,14 @@ function mockRes() {
   out = await send({ id: 1 }, { text: 'зачем ?' });
   assert.deepStrictEqual(out, ['Пришли голосовое, аудиофайл, видео или картинку с текстом.']);
 
+  // the strong model is not available: the call is still planned, and the plan says by what
+  strongModelDown = true;
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
+  assert.ok(out[0].includes('Номер: +34931234567') && out[0].includes('• План составила запасная, слабая модель'));
+  strongModelDown = false;
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
+  assert.ok(!out[0].includes('запасная'));
+
   // ---------- check before the plan ----------
   const fromBot = (id, text) => ({ message_id: id, from: { id: 99, is_bot: true }, text });
   out = await send({ id: 1 }, { text: '/call +34931234567 купи билет на поезд на 8.24' });
@@ -496,14 +515,63 @@ function mockRes() {
   assert.ok(planned[1].user.startsWith('Позвонить на +34931234567 (клиника).\nBook a GP appointment for tomorrow morning.'));
   assert.ok(planned[1].user.endsWith('Поправка: не утром, а после 16:00'));
 
-  // card details never reach the models or the chat
+  // limits are part of the task: shown in the plan, read back from it and sent to the agent
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром, рамки на твоё усмотрение' });
+  assert.ok(out[0].includes('Book a GP appointment for tomorrow morning.\nРамки (в них бот решает сам, не возвращаясь к тебе):\n- время: с 9 до 12 (по умолчанию)\n- если ничего нет: вернуться с вариантами\n\n'));
+  assert.ok(callsLib.parsePlan(out[0]).task.endsWith('- если ничего нет: вернуться с вариантами'));
+  assert.ok(callsLib.agentPrompt(callsLib.parsePlan(out[0])).includes('- время: с 9 до 12 (по умолчанию)'));
+  planned.pop();
+
+  // the card never reaches the planner model or the chat: it waits in the store for the tap
+  const leaked = () => calls.some((c) => c.url !== 'https://redis.example' && /4111|02\/29|cvv 123/.test(String(c.opts.body)));
+  const cardKeys = () => Object.keys(redisKV).filter((k) => k.startsWith('callcard:'));
   out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь, карта 4111 1111 1111 1111 02/29 cvv 123' });
-  assert.ok(out[0].includes('• Данные карты в звонок не передаются'));
-  assert.ok(!calls.some((c) => /4111|02\/29|cvv 123/.test(String(c.opts.body))));
+  assert.ok(out[0].includes('Карта: •••• 1111 (бот продиктует её по телефону, если оплату по ссылке не дают)'));
+  assert.ok(!leaked());
   assert.ok(planned[2].user.includes('[номер карты скрыт] [срок скрыт] [CVV скрыт]'));
+  assert.deepStrictEqual(cardKeys(), [`callcard:1:${tgMessageId}`]);
+
+  // a correction of the plan carries the card over to the new plan
+  let cardPlan = await send({ id: 1 }, { text: 'и попроси чек на почту', reply_to_message: fromBot(tgMessageId, out[0]) });
+  assert.ok(cardPlan[0].includes('Карта: •••• 1111') && !leaked());
+  // the correction is added to the owner's own words, not to the planner's retelling of them
+  assert.strictEqual(planned[3].user, '+34931234567 оплати бронь, карта [номер карты скрыт] [срок скрыт] [CVV скрыт]\n\nПоправка: и попроси чек на почту');
+  assert.deepStrictEqual(cardKeys(), [`callcard:1:${tgMessageId}`]);
+
+  // confirmed: only the voice agent gets the card, and it is gone from the store
+  await press({ id: 1 }, 'call:go', cardPlan[0], tgMessageId);
+  let paid = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body).conversation_initiation_client_data;
+  assert.ok(paid.conversation_config_override.agent.prompt.prompt.includes('# Payment card\nNumber: 4111 1111 1111 1111\nExpires (month/year): 02/29\nSecurity code: 123'));
+  assert.ok(!paid.conversation_config_override.agent.prompt.prompt.includes('Never give or take payment card details'));
+  // the agent also gets the brief in the owner's words, cards cut out
+  assert.ok(paid.conversation_config_override.agent.prompt.prompt.includes('# What the person asked, in their own words'));
+  assert.ok(paid.conversation_config_override.agent.prompt.prompt.includes('оплати бронь, карта [номер карты скрыт] [срок скрыт] [CVV скрыт]\n\nПоправка: и попроси чек на почту'));
+  assert.ok(!JSON.stringify(paid.dynamic_variables).includes('4111'));
+  assert.ok(!calls.some((c) => c.url.includes('api.telegram.org') && String(c.opts.body).includes('4111')));
+  assert.deepStrictEqual(cardKeys(), []);
+  assert.ok(!redisKV[`calllog:conv_${dialed}`].includes('4111'));
+
+  // the card is gone (an hour passed, or the store is off): nothing is dialed
+  out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь, карта 4111 1111 1111 1111 02/29 cvv 123' });
+  delete redisKV[cardKeys()[0]];
+  await press({ id: 1 }, 'call:go', out[0]);
+  assert.ok(!calls.some((c) => c.url.includes('elevenlabs.io')));
+  assert.ok(tgCalls('editMessageText')[0].text.endsWith('Отправь задание с картой ещё раз.'));
+
+  // "no card on the phone": the card is dropped and the agent keeps the strict rule
+  out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь без карты по телефону, карта 4111 1111 1111 1111 02/29 cvv 123' });
+  assert.ok(!out[0].includes('Карта: ••••') && out[0].includes('• Карта в звонок не передаётся'));
+  assert.deepStrictEqual(cardKeys(), []);
+  planned.length = 3;
+
+  // a card number said on the call is cut from the transcript; phone numbers stay
+  assert.strictEqual(callsLib.formatTranscript([
+    { role: 'agent', message: 'The number is four one one one, one one one one, one one one one, one one one one.' },
+    { role: 'user', message: 'So 4111 1111 1111 1111, and your phone is two zero two, five zero seven, seven two six six?' },
+  ]), 'Бот: The number is [номер карты скрыт].\nСобеседник: So [номер карты скрыт], and your phone is two zero two, five zero seven, seven two six six?');
+  assert.deepStrictEqual(callsLib.redactCards('5555 5555 5555 4444\n12/27\n321').card, { number: '5555555555554444', expiry: '12/27', cvv: '321' });
   assert.deepStrictEqual(callsLib.redactCards('тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W'),
-    { text: 'тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W', found: false });
-  assert.strictEqual(callsLib.redactCards('5555 5555 5555 4444\n12/27\n321').text, '[номер карты скрыт]\n12/27\n321');
+    { text: 'тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W', found: false, card: null });
   assert.strictEqual(callsLib.redactCards('amex 378282246310005, 04/2028, 1234').text, 'amex [номер карты скрыт], [срок скрыт], [CVV скрыт]');
 
   // ---------- /call by name ----------
@@ -607,16 +675,40 @@ function mockRes() {
   // the number is the one that was called, though the reply does not name it
   assert.ok(out[0].includes('Номер: +34931234567') && out[0].includes('Продолжение звонка: conv_1'));
   assert.strictEqual(planned[0].user, 'скажи, что в 10 не могу, пусть будет 12:00');
-  assert.ok(planned[0].system.includes('# Earlier call to the same number'));
+  assert.ok(planned[0].system.includes('# Earlier calls about the same matter'));
   assert.ok(planned[0].system.includes('Book a GP appointment for tomorrow morning.') && planned[0].system.includes('Собеседник: Sí, mañana a las 10.'));
 
   // confirmed: the agent knows what was said on the earlier call
-  await press({ id: 1 }, 'call:go', out[0]);
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
   const again = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body);
   assert.strictEqual(again.to_number, '+34931234567');
   const againPrompt = again.conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
-  assert.ok(againPrompt.includes('# Earlier call') && againPrompt.includes('Собеседник: Sí, mañana a las 10.'));
-  assert.strictEqual(JSON.parse(redisKV[`calllog:conv_${dialed}`]).previous, 'conv_1');
+  assert.ok(againPrompt.includes('# Earlier calls about the same matter') && againPrompt.includes('Собеседник: Sí, mañana a las 10.'));
+  // the earlier task and the new words are there verbatim, whatever the planner made of them
+  assert.ok(againPrompt.includes('Task given to the assistant:\nBook a GP appointment for tomorrow morning.'));
+  assert.ok(againPrompt.includes('# What the person asked, in their own words') && againPrompt.includes('скажи, что в 10 не могу, пусть будет 12:00'));
+  const second = JSON.parse(redisKV[`calllog:conv_${dialed}`]);
+  assert.ok(second.previous === 'conv_1' && second.brief === 'скажи, что в 10 не могу, пусть будет 12:00');
+
+  // a follow-up of the follow-up still knows the first call
+  const secondId = `conv_${dialed}`;
+  hooked = await hook({ ...done, data: { ...done.data, conversation_id: secondId } });
+  out = await send({ id: 1 }, { text: 'и спроси про парковку', reply_to_message: fromBot(tgMessageId - 1, hooked.texts[0]) });
+  assert.ok(out[0].includes(`Продолжение звонка: ${secondId}`));
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
+  const third = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
+    .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
+  assert.ok(third.includes('## Call 1') && third.includes('## The latest call'));
+  assert.ok(third.includes('Book a GP appointment for tomorrow morning.') && third.includes('скажи, что в 10 не могу, пусть будет 12:00') && third.includes('и спроси про парковку'));
+
+  // a result from before the log existed: its text becomes the record, and the agent gets it
+  const oldResult = '📞 Звонок на +34931234567 завершён, 10:00.\n\nИтог: достигнуто\n- Пассажир: Daniil. Номер бронирования: ACF2CD.';
+  out = await send({ id: 1 }, { text: 'закончи бронь', reply_to_message: fromBot(55, oldResult) });
+  assert.ok(out[0].includes('Номер: +34931234567') && out[0].includes('Продолжение звонка: m55'));
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
+  const fromOld = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
+    .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
+  assert.ok(fromOld.includes('Пассажир: Daniil. Номер бронирования: ACF2CD.') && fromOld.includes('закончи бронь'));
 
   // a reply to the transcript message of that call works the same way, also with /call and by voice
   out = await send({ id: 1 }, { text: 'перезвони и перенеси на среду', reply_to_message: fromBot(reportId + 1, '🎤 Бот: Hola') });

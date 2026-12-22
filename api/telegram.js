@@ -289,14 +289,19 @@ const CALL_USAGE = [
   'Перезвонить с поправкой: ответь текстом или голосом на итог звонка.',
 ].join('\n');
 
-const CARD_NOTE = 'Данные карты в звонок не передаются: бот попросит прислать ссылку или форму оплаты на почту.';
+const CARD_NOTE = 'Карта в звонок не передаётся: бот попросит прислать ссылку или форму оплаты на почту.';
+const CARD_GONE = 'Данные карты уже стёрты: они хранятся час и только до звонка. Отправь задание с картой ещё раз.';
 
 // Checks the brief, then either asks what is missing or shows the plan with the confirm button.
 // Nothing is dialed here. `previous` is the earlier call when this one is a follow-up.
 async function proposeCall(msg, rawBrief, previous, options = {}) {
   const chatId = msg.chat.id;
-  // Card details stop here: neither the models nor the chat get them back.
-  const { text: brief, found: cardHidden } = calls.redactCards(rawBrief);
+  // Card details stop here: the planner model and the chat never get them. Only the voice agent
+  // does, after the tap on "Звонить". Until then the card waits in the store (see calls.saveCard).
+  const redacted = calls.redactCards(rawBrief);
+  const card = redacted.card || options.card || null;
+  let brief = redacted.text;
+  if (card && !brief.includes(calls.CARD_HIDDEN)) brief += `\nКарта для оплаты: ${calls.CARD_HIDDEN}`;
   await tg('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
   const [review, planned] = await Promise.all([
     // A failed check must not stop a call: the plan is still shown and confirmed by hand.
@@ -311,7 +316,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
 
   if (review.blockers.length && !options.asIs) {
     // The brief is kept in this message: the answer to it is merged with calls.parseQuestion().
-    await tg('sendMessage', {
+    const asked = await tg('sendMessage', {
       chat_id: chatId,
       text: calls.questionMessage(review, brief, previousId).slice(0, 4000),
       reply_parameters: reply,
@@ -321,6 +326,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
         { text: '❌ Отмена', callback_data: 'call:no' },
       ]] },
     });
+    await calls.saveCard(chatId, asked && asked.message_id, card);
     return;
   }
 
@@ -342,13 +348,16 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
     return;
   }
   plan.previous = previousId;
+  const useCard = Boolean(card) && plan.cardAllowed !== false;
+  plan.cardLast4 = useCard ? card.number.slice(-4) : '';
   plan.warnings = [
-    ...(cardHidden ? [CARD_NOTE] : []),
+    ...(plan.weakModel ? ['План составила запасная, слабая модель: основная не ответила. Проверь его внимательнее.'] : []),
+    ...(card && !useCard ? [CARD_NOTE] : []),
     ...(options.asIs ? review.blockers.map((q) => `Не уточнено: ${q}`) : []),
     ...review.warnings,
   ];
   // The plan is kept in this message: the button handler reads it back with calls.parsePlan().
-  await tg('sendMessage', {
+  const shown = await tg('sendMessage', {
     chat_id: chatId,
     text: calls.planSummary(plan).slice(0, 4000),
     reply_parameters: reply,
@@ -358,6 +367,8 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
       { text: '❌ Отмена', callback_data: 'call:no' },
     ]] },
   });
+  if (useCard) await calls.saveCard(chatId, shown && shown.message_id, card);
+  await calls.saveBrief(chatId, shown && shown.message_id, brief);
 }
 
 // Which of the bot's call messages this message replies to: 'question', 'plan', 'result' or ''.
@@ -405,8 +416,9 @@ async function handleCallReply(msg, text, kind) {
       return;
     }
     await retire();
-    const previous = await calls.loadCallLog(asked.previousId);
-    await proposeCall(msg, `${asked.brief}\n\nУточнение: ${text}`, previous);
+    const previous = await calls.loadCallChain(asked.previousId);
+    const card = await calls.takeCard(chatId, replied.message_id);
+    await proposeCall(msg, `${asked.brief}\n\nУточнение: ${text}`, previous, { card });
     return;
   }
   if (kind === 'plan') {
@@ -416,14 +428,15 @@ async function handleCallReply(msg, text, kind) {
       return;
     }
     await retire();
-    const previous = await calls.loadCallLog(plan.previous);
+    const previous = await calls.loadCallChain(plan.previous);
+    // The owner's own words when they are still known; otherwise the plan's task stands in for them.
+    const original = await calls.loadBrief(chatId, replied.message_id);
     const brief = [
-      `Позвонить на ${plan.number}${plan.callee ? ` (${plan.callee})` : ''}.`,
-      plan.task,
+      ...(original ? [original] : [`Позвонить на ${plan.number}${plan.callee ? ` (${plan.callee})` : ''}.`, plan.task]),
       '',
       `Поправка: ${text}`,
     ].join('\n');
-    await proposeCall(msg, brief, previous);
+    await proposeCall(msg, brief, previous, { card: await calls.takeCard(chatId, replied.message_id) });
     return;
   }
   const previous = await calls.previousFromResult(chatId, replied);
@@ -490,6 +503,7 @@ async function handleCallback(query) {
   }
 
   if (m[1] === 'no') {
+    await calls.takeCard(chatId, message.message_id); // a cancelled call keeps no card
     await answer('Отменено.');
     await finish('Отменено.');
     return;
@@ -504,7 +518,8 @@ async function handleCallback(query) {
     }
     await answer('Готовлю план…');
     try {
-      await proposeCall(message, asked.brief, await calls.loadCallLog(asked.previousId), { asIs: true });
+      const card = await calls.takeCard(chatId, message.message_id);
+      await proposeCall(message, asked.brief, await calls.loadCallChain(asked.previousId), { asIs: true, card });
     } catch (e) {
       console.error('proposeCall failed', e);
       await sendText(chatId, `Ошибка: ${e.message}`, message.message_id);
@@ -517,15 +532,25 @@ async function handleCallback(query) {
     await finish('Не смог прочитать план. Отправь /call ещё раз.');
     return;
   }
+  if (plan.cardLast4) {
+    // From the store; without it, from the owner's own message that this plan answers.
+    const replied = message.reply_to_message && message.reply_to_message.text;
+    plan.card = (await calls.takeCard(chatId, message.message_id)) || calls.redactCards(replied).card;
+    if (!plan.card || plan.card.number.slice(-4) !== plan.cardLast4) {
+      await answer('Нет данных карты.');
+      await finish(CARD_GONE);
+      return;
+    }
+  }
   await answer('Звоню…');
   try {
     await calls.rememberPlace(plan);
-    // A follow-up call gets what was said on the earlier one.
-    const earlier = await calls.loadCallLog(plan.previous);
-    if (earlier) {
-      plan.previousSummary = earlier.summary || '';
-      plan.previousTranscript = earlier.transcript || '';
-    }
+    // The agent gets the owner's own words next to the planner's task, and everything known
+    // about the earlier calls: no fact depends on the planner having repeated it.
+    const asked = message.reply_to_message;
+    plan.brief = (await calls.loadBrief(chatId, message.message_id))
+      || (asked && asked.text && !(asked.from && asked.from.is_bot) ? calls.redactCards(asked.text).text : '');
+    plan.earlier = await calls.loadCallChain(plan.previous);
     const replyTo = message.reply_to_message && message.reply_to_message.message_id;
     await calls.startCall(plan, { chatId, replyTo });
     await finish('Звоню. Итог и расшифровку пришлю сюда.');
