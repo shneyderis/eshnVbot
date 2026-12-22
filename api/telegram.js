@@ -367,6 +367,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
     ]] },
   });
   if (useCard) await calls.saveCard(chatId, shown && shown.message_id, card);
+  await calls.saveBrief(chatId, shown && shown.message_id, brief);
 }
 
 // Which of the bot's call messages this message replies to: 'question', 'plan', 'result' or ''.
@@ -414,7 +415,7 @@ async function handleCallReply(msg, text, kind) {
       return;
     }
     await retire();
-    const previous = await calls.loadCallLog(asked.previousId);
+    const previous = await calls.loadCallChain(asked.previousId);
     const card = await calls.takeCard(chatId, replied.message_id);
     await proposeCall(msg, `${asked.brief}\n\nУточнение: ${text}`, previous, { card });
     return;
@@ -426,10 +427,11 @@ async function handleCallReply(msg, text, kind) {
       return;
     }
     await retire();
-    const previous = await calls.loadCallLog(plan.previous);
+    const previous = await calls.loadCallChain(plan.previous);
+    // The owner's own words when they are still known; otherwise the plan's task stands in for them.
+    const original = await calls.loadBrief(chatId, replied.message_id);
     const brief = [
-      `Позвонить на ${plan.number}${plan.callee ? ` (${plan.callee})` : ''}.`,
-      plan.task,
+      ...(original ? [original] : [`Позвонить на ${plan.number}${plan.callee ? ` (${plan.callee})` : ''}.`, plan.task]),
       '',
       `Поправка: ${text}`,
     ].join('\n');
@@ -516,7 +518,7 @@ async function handleCallback(query) {
     await answer('Готовлю план…');
     try {
       const card = await calls.takeCard(chatId, message.message_id);
-      await proposeCall(message, asked.brief, await calls.loadCallLog(asked.previousId), { asIs: true, card });
+      await proposeCall(message, asked.brief, await calls.loadCallChain(asked.previousId), { asIs: true, card });
     } catch (e) {
       console.error('proposeCall failed', e);
       await sendText(chatId, `Ошибка: ${e.message}`, message.message_id);
@@ -542,12 +544,12 @@ async function handleCallback(query) {
   await answer('Звоню…');
   try {
     await calls.rememberPlace(plan);
-    // A follow-up call gets what was said on the earlier one.
-    const earlier = await calls.loadCallLog(plan.previous);
-    if (earlier) {
-      plan.previousSummary = earlier.summary || '';
-      plan.previousTranscript = earlier.transcript || '';
-    }
+    // The agent gets the owner's own words next to the planner's task, and everything known
+    // about the earlier calls: no fact depends on the planner having repeated it.
+    const asked = message.reply_to_message;
+    plan.brief = (await calls.loadBrief(chatId, message.message_id))
+      || (asked && asked.text && !(asked.from && asked.from.is_bot) ? calls.redactCards(asked.text).text : '');
+    plan.earlier = await calls.loadCallChain(plan.previous);
     const replyTo = message.reply_to_message && message.reply_to_message.message_id;
     await calls.startCall(plan, { chatId, replyTo });
     await finish('Звоню. Итог и расшифровку пришлю сюда.');

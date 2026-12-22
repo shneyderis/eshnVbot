@@ -517,7 +517,8 @@ function mockRes() {
   // a correction of the plan carries the card over to the new plan
   let cardPlan = await send({ id: 1 }, { text: 'и попроси чек на почту', reply_to_message: fromBot(tgMessageId, out[0]) });
   assert.ok(cardPlan[0].includes('Карта: •••• 1111') && !leaked());
-  assert.ok(planned[3].user.endsWith(`Поправка: и попроси чек на почту\nКарта для оплаты: [номер карты скрыт]`));
+  // the correction is added to the owner's own words, not to the planner's retelling of them
+  assert.strictEqual(planned[3].user, '+34931234567 оплати бронь, карта [номер карты скрыт] [срок скрыт] [CVV скрыт]\n\nПоправка: и попроси чек на почту');
   assert.deepStrictEqual(cardKeys(), [`callcard:1:${tgMessageId}`]);
 
   // confirmed: only the voice agent gets the card, and it is gone from the store
@@ -525,6 +526,9 @@ function mockRes() {
   let paid = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body).conversation_initiation_client_data;
   assert.ok(paid.conversation_config_override.agent.prompt.prompt.includes('# Payment card\nNumber: 4111 1111 1111 1111\nExpires (month/year): 02/29\nSecurity code: 123'));
   assert.ok(!paid.conversation_config_override.agent.prompt.prompt.includes('Never give or take payment card details'));
+  // the agent also gets the brief in the owner's words, cards cut out
+  assert.ok(paid.conversation_config_override.agent.prompt.prompt.includes('# What the person asked, in their own words'));
+  assert.ok(paid.conversation_config_override.agent.prompt.prompt.includes('оплати бронь, карта [номер карты скрыт] [срок скрыт] [CVV скрыт]\n\nПоправка: и попроси чек на почту'));
   assert.ok(!JSON.stringify(paid.dynamic_variables).includes('4111'));
   assert.ok(!calls.some((c) => c.url.includes('api.telegram.org') && String(c.opts.body).includes('4111')));
   assert.deepStrictEqual(cardKeys(), []);
@@ -654,16 +658,40 @@ function mockRes() {
   // the number is the one that was called, though the reply does not name it
   assert.ok(out[0].includes('Номер: +34931234567') && out[0].includes('Продолжение звонка: conv_1'));
   assert.strictEqual(planned[0].user, 'скажи, что в 10 не могу, пусть будет 12:00');
-  assert.ok(planned[0].system.includes('# Earlier call to the same number'));
+  assert.ok(planned[0].system.includes('# Earlier calls about the same matter'));
   assert.ok(planned[0].system.includes('Book a GP appointment for tomorrow morning.') && planned[0].system.includes('Собеседник: Sí, mañana a las 10.'));
 
   // confirmed: the agent knows what was said on the earlier call
-  await press({ id: 1 }, 'call:go', out[0]);
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
   const again = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body);
   assert.strictEqual(again.to_number, '+34931234567');
   const againPrompt = again.conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
-  assert.ok(againPrompt.includes('# Earlier call') && againPrompt.includes('Собеседник: Sí, mañana a las 10.'));
-  assert.strictEqual(JSON.parse(redisKV[`calllog:conv_${dialed}`]).previous, 'conv_1');
+  assert.ok(againPrompt.includes('# Earlier calls about the same matter') && againPrompt.includes('Собеседник: Sí, mañana a las 10.'));
+  // the earlier task and the new words are there verbatim, whatever the planner made of them
+  assert.ok(againPrompt.includes('Task given to the assistant:\nBook a GP appointment for tomorrow morning.'));
+  assert.ok(againPrompt.includes('# What the person asked, in their own words') && againPrompt.includes('скажи, что в 10 не могу, пусть будет 12:00'));
+  const second = JSON.parse(redisKV[`calllog:conv_${dialed}`]);
+  assert.ok(second.previous === 'conv_1' && second.brief === 'скажи, что в 10 не могу, пусть будет 12:00');
+
+  // a follow-up of the follow-up still knows the first call
+  const secondId = `conv_${dialed}`;
+  hooked = await hook({ ...done, data: { ...done.data, conversation_id: secondId } });
+  out = await send({ id: 1 }, { text: 'и спроси про парковку', reply_to_message: fromBot(tgMessageId - 1, hooked.texts[0]) });
+  assert.ok(out[0].includes(`Продолжение звонка: ${secondId}`));
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
+  const third = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
+    .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
+  assert.ok(third.includes('## Call 1') && third.includes('## The latest call'));
+  assert.ok(third.includes('Book a GP appointment for tomorrow morning.') && third.includes('скажи, что в 10 не могу, пусть будет 12:00') && third.includes('и спроси про парковку'));
+
+  // a result from before the log existed: its text becomes the record, and the agent gets it
+  const oldResult = '📞 Звонок на +34931234567 завершён, 10:00.\n\nИтог: достигнуто\n- Пассажир: Daniil. Номер бронирования: ACF2CD.';
+  out = await send({ id: 1 }, { text: 'закончи бронь', reply_to_message: fromBot(55, oldResult) });
+  assert.ok(out[0].includes('Номер: +34931234567') && out[0].includes('Продолжение звонка: m55'));
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
+  const fromOld = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
+    .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
+  assert.ok(fromOld.includes('Пассажир: Daniil. Номер бронирования: ACF2CD.') && fromOld.includes('закончи бронь'));
 
   // a reply to the transcript message of that call works the same way, also with /call and by voice
   out = await send({ id: 1 }, { text: 'перезвони и перенеси на среду', reply_to_message: fromBot(reportId + 1, '🎤 Бот: Hola') });
