@@ -741,6 +741,14 @@ function mockRes() {
   assert.ok(out[0] === '🎤 Перенеси на среду.' && out[1].includes('Продолжение звонка: conv_1'));
   spoken = 'Привет, это тест.\n';
 
+  // a long transcript comes in several messages: a reply to a later part, which has no mark, is a follow-up too
+  hooked = await hook({ ...done, event_timestamp: 2, data: { ...done.data, conversation_id: 'conv_long',
+    transcript: [...done.data.transcript, ...Array.from({ length: 300 }, (_, i) => ({ role: i % 2 ? 'user' : 'agent', message: `Line ${i} ${'word '.repeat(12)}` }))] } });
+  const lastPart = hooked.texts[hooked.texts.length - 1];
+  assert.ok(hooked.texts.length > 2 && !lastPart.startsWith('🎤') && !lastPart.startsWith('📞'));
+  out = await send({ id: 1 }, { text: 'перезвони и оплати', reply_to_message: fromBot(tgMessageId, lastPart) });
+  assert.ok(out[0].includes('Продолжение звонка: conv_long'));
+
   // an ordinary transcribed voice note is not a call: a reply to it is nothing special
   out = await send({ id: 1 }, { text: 'перенеси на среду', reply_to_message: fromBot(5, '🎤 Привет, это тест.') });
   assert.deepStrictEqual(out, ['Пришли голосовое, аудиофайл, видео или картинку с текстом.']);

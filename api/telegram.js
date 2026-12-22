@@ -386,8 +386,9 @@ async function callReplyKind(msg) {
   if (!replied || !replied.text || !(replied.from && replied.from.is_bot)) return '';
   const kind = calls.replyKind(replied.text);
   if (kind) return kind;
-  // The transcript of a call looks like any transcribed voice note; the store knows it is a call.
-  if (replied.text.startsWith('🎤') && (await calls.linkedCall(msg.chat.id, replied.message_id))) return 'result';
+  // The transcript of a call looks like any transcribed voice note, and its later parts (a long
+  // one is sent in several messages) have no mark at all; the store knows they belong to a call.
+  if (await calls.linkedCall(msg.chat.id, replied.message_id)) return 'result';
   return '';
 }
 

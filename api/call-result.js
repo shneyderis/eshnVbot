@@ -62,7 +62,7 @@ async function onTranscript(data) {
     const note = 'Собеседника не было слышно: возможно, автоответчик, меню или трубку сразу положили.';
     const first = await bot.sendText(to.chatId, `${head}\n${note}`, to.replyTo);
     const rest = text ? await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo) : [];
-    await remember(data, to, { summary: note, transcript: text }, [first, rest[0]]);
+    await remember(data, to, { summary: note, transcript: text }, [first, ...rest]);
     return;
   }
   // The goal for the report is the full task saved at the start; the one echoed by ElevenLabs is cut.
@@ -71,7 +71,7 @@ async function onTranscript(data) {
   const reported = await bot.sendLong(to.chatId, `${head}\n\n${summary}\n\nПерезвонить с поправкой: ответь на это сообщение.`, to.replyTo);
   // Same "🎤" prefix as transcribed voice notes, so /tr and /sum work on it as a reply.
   const transcript = await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo);
-  await remember(data, to, { summary, transcript: text }, [reported[0], transcript[0]]);
+  await remember(data, to, { summary, transcript: text }, [...reported, ...transcript]);
 }
 
 async function onFailure(data) {
