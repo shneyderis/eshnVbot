@@ -176,6 +176,7 @@ global.fetch = async (url, opts = {}) => {
         callee_ru: 'клиника', goal_ru: 'Записаться к терапевту на завтра утром.',
         first_message: 'Hola, soy un asistente de IA y llamo de parte de Eugene.',
         task: 'Book a GP appointment for tomorrow morning.',
+        limits_ru: body.messages[1].content.includes('рамки') ? ['время: с 9 до 12 (по умолчанию)', 'если ничего нет: вернуться с вариантами'] : [],
       }) } }] });
     }
     const target = /Target language: (\w+)\./.exec(body.messages[0].content)[1];
@@ -392,7 +393,7 @@ function mockRes() {
     tg_chat_id: '1', tg_reply_to: '5', call_number: '+34931234567', call_task: 'Book a GP appointment for tomorrow morning.',
     call_language: 'es',
   });
-  assert.ok(override.prompt.prompt.includes('Use judgment the way a sensible personal assistant would') && !override.prompt.prompt.includes('# Earlier call'));
+  assert.ok(override.prompt.prompt.includes('inside them you decide on your own') && !override.prompt.prompt.includes('# Earlier call'));
   assert.ok(tgCalls('editMessageText')[0].text.endsWith('Звоню. Итог и расшифровку пришлю сюда.'));
 
   // second tap on the same message does not dial again
@@ -495,6 +496,13 @@ function mockRes() {
   assert.ok(out[0].startsWith('📞 Позвонить?'));
   assert.ok(planned[1].user.startsWith('Позвонить на +34931234567 (клиника).\nBook a GP appointment for tomorrow morning.'));
   assert.ok(planned[1].user.endsWith('Поправка: не утром, а после 16:00'));
+
+  // limits are part of the task: shown in the plan, read back from it and sent to the agent
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром, рамки на твоё усмотрение' });
+  assert.ok(out[0].includes('Book a GP appointment for tomorrow morning.\nРамки (в них бот решает сам, не возвращаясь к тебе):\n- время: с 9 до 12 (по умолчанию)\n- если ничего нет: вернуться с вариантами\n\n'));
+  assert.ok(callsLib.parsePlan(out[0]).task.endsWith('- если ничего нет: вернуться с вариантами'));
+  assert.ok(callsLib.agentPrompt(callsLib.parsePlan(out[0])).includes('- время: с 9 до 12 (по умолчанию)'));
+  planned.pop();
 
   // card details never reach the models or the chat
   out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь, карта 4111 1111 1111 1111 02/29 cvv 123' });
