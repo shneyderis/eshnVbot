@@ -176,6 +176,7 @@ global.fetch = async (url, opts = {}) => {
         callee_ru: 'клиника', goal_ru: 'Записаться к терапевту на завтра утром.',
         first_message: 'Hola, soy un asistente de IA y llamo de parte de Eugene.',
         task: 'Book a GP appointment for tomorrow morning.',
+        card_allowed: !body.messages[1].content.includes('без карты'),
         limits_ru: body.messages[1].content.includes('рамки') ? ['время: с 9 до 12 (по умолчанию)', 'если ничего нет: вернуться с вариантами'] : [],
       }) } }] });
     }
@@ -504,14 +505,52 @@ function mockRes() {
   assert.ok(callsLib.agentPrompt(callsLib.parsePlan(out[0])).includes('- время: с 9 до 12 (по умолчанию)'));
   planned.pop();
 
-  // card details never reach the models or the chat
+  // the card never reaches the planner model or the chat: it waits in the store for the tap
+  const leaked = () => calls.some((c) => c.url !== 'https://redis.example' && /4111|02\/29|cvv 123/.test(String(c.opts.body)));
+  const cardKeys = () => Object.keys(redisKV).filter((k) => k.startsWith('callcard:'));
   out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь, карта 4111 1111 1111 1111 02/29 cvv 123' });
-  assert.ok(out[0].includes('• Данные карты в звонок не передаются'));
-  assert.ok(!calls.some((c) => /4111|02\/29|cvv 123/.test(String(c.opts.body))));
+  assert.ok(out[0].includes('Карта: •••• 1111 (бот продиктует её по телефону, если оплату по ссылке не дают)'));
+  assert.ok(!leaked());
   assert.ok(planned[2].user.includes('[номер карты скрыт] [срок скрыт] [CVV скрыт]'));
+  assert.deepStrictEqual(cardKeys(), [`callcard:1:${tgMessageId}`]);
+
+  // a correction of the plan carries the card over to the new plan
+  let cardPlan = await send({ id: 1 }, { text: 'и попроси чек на почту', reply_to_message: fromBot(tgMessageId, out[0]) });
+  assert.ok(cardPlan[0].includes('Карта: •••• 1111') && !leaked());
+  assert.ok(planned[3].user.endsWith(`Поправка: и попроси чек на почту\nКарта для оплаты: [номер карты скрыт]`));
+  assert.deepStrictEqual(cardKeys(), [`callcard:1:${tgMessageId}`]);
+
+  // confirmed: only the voice agent gets the card, and it is gone from the store
+  await press({ id: 1 }, 'call:go', cardPlan[0], tgMessageId);
+  let paid = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body).conversation_initiation_client_data;
+  assert.ok(paid.conversation_config_override.agent.prompt.prompt.includes('# Payment card\nNumber: 4111 1111 1111 1111\nExpires (month/year): 02/29\nSecurity code: 123'));
+  assert.ok(!paid.conversation_config_override.agent.prompt.prompt.includes('Never give or take payment card details'));
+  assert.ok(!JSON.stringify(paid.dynamic_variables).includes('4111'));
+  assert.ok(!calls.some((c) => c.url.includes('api.telegram.org') && String(c.opts.body).includes('4111')));
+  assert.deepStrictEqual(cardKeys(), []);
+  assert.ok(!redisKV[`calllog:conv_${dialed}`].includes('4111'));
+
+  // the card is gone (an hour passed, or the store is off): nothing is dialed
+  out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь, карта 4111 1111 1111 1111 02/29 cvv 123' });
+  delete redisKV[cardKeys()[0]];
+  await press({ id: 1 }, 'call:go', out[0]);
+  assert.ok(!calls.some((c) => c.url.includes('elevenlabs.io')));
+  assert.ok(tgCalls('editMessageText')[0].text.endsWith('Отправь задание с картой ещё раз.'));
+
+  // "no card on the phone": the card is dropped and the agent keeps the strict rule
+  out = await send({ id: 1 }, { text: '/call +34931234567 оплати бронь без карты по телефону, карта 4111 1111 1111 1111 02/29 cvv 123' });
+  assert.ok(!out[0].includes('Карта: ••••') && out[0].includes('• Карта в звонок не передаётся'));
+  assert.deepStrictEqual(cardKeys(), []);
+  planned.length = 3;
+
+  // a card number said on the call is cut from the transcript; phone numbers stay
+  assert.strictEqual(callsLib.formatTranscript([
+    { role: 'agent', message: 'The number is four one one one, one one one one, one one one one, one one one one.' },
+    { role: 'user', message: 'So 4111 1111 1111 1111, and your phone is two zero two, five zero seven, seven two six six?' },
+  ]), 'Бот: The number is [номер карты скрыт].\nСобеседник: So [номер карты скрыт], and your phone is two zero two, five zero seven, seven two six six?');
+  assert.deepStrictEqual(callsLib.redactCards('5555 5555 5555 4444\n12/27\n321').card, { number: '5555555555554444', expiry: '12/27', cvv: '321' });
   assert.deepStrictEqual(callsLib.redactCards('тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W'),
-    { text: 'тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W', found: false });
-  assert.strictEqual(callsLib.redactCards('5555 5555 5555 4444\n12/27\n321').text, '[номер карты скрыт]\n12/27\n321');
+    { text: 'тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W', found: false, card: null });
   assert.strictEqual(callsLib.redactCards('amex 378282246310005, 04/2028, 1234').text, 'amex [номер карты скрыт], [срок скрыт], [CVV скрыт]');
 
   // ---------- /call by name ----------
