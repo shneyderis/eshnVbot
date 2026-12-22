@@ -186,6 +186,8 @@ global.fetch = async (url, opts = {}) => {
         first_message: 'Hola, soy un asistente de IA y llamo de parte de Eugene.',
         task: 'Book a GP appointment for tomorrow morning.',
         card_allowed: !body.messages[1].content.includes('без карты'),
+        // a saved card is used for a purchase, when the planner is told there is one
+        use_saved_card: body.messages[0].content.includes('# Saved payment card') && body.messages[1].content.includes('купи'),
         limits_ru: body.messages[1].content.includes('рамки') ? ['время: с 9 до 12 (по умолчанию)', 'если ничего нет: вернуться с вариантами'] : [],
       }) } }] });
     }
@@ -326,7 +328,7 @@ function mockRes() {
   assert.ok(!menus.find((m) => !m.scope).commands.some((c) => c.command === 'call'));
   const adminMenu = menus.find((m) => m.scope);
   assert.deepStrictEqual(adminMenu.scope, { type: 'chat', chat_id: 1 });
-  assert.deepStrictEqual(adminMenu.commands.slice(0, 3).map((c) => c.command), ['call', 'contacts', 'forget']);
+  assert.deepStrictEqual(adminMenu.commands.slice(0, 4).map((c) => c.command), ['call', 'profile', 'contacts', 'forget']);
   out = await send(stranger, { text: '/start' });
   assert.ok(out[0].includes('/join') && !out[0].includes('/ban'));
   menus = calls.filter((c) => c.url.includes('/setMyCommands')).map((c) => JSON.parse(c.opts.body));
@@ -574,6 +576,56 @@ function mockRes() {
   assert.deepStrictEqual(callsLib.redactCards('тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W'),
     { text: 'тел +34 637 752 493, поезд 12/23 в 8.24, паспорт 60522041W', found: false, card: null });
   assert.strictEqual(callsLib.redactCards('amex 378282246310005, 04/2028, 1234').text, 'amex [номер карты скрыт], [срок скрыт], [CVV скрыт]');
+
+  // ---------- saved details and saved card: nothing to repeat in a brief ----------
+  out = await send({ id: 42 }, { text: '/profile Я: Yevhen' });
+  assert.deepStrictEqual(out, ['Только для админа.']);
+  out = await send({ id: 1 }, { text: '/profile' });
+  assert.ok(out[0].startsWith('Профиль пуст.') && out[0].endsWith('Сохранённой карты нет.'));
+  out = await send({ id: 1 }, { text: '/profile карта 4111 1111 1111 1111 02/29' });
+  assert.ok(out[0].includes('карту не сохраняю') && !redisKV.callprofile);
+  await send({ id: 1 }, { text: '/profile Я: Yevhen Shneyderis, email shneyderis@example.com' });
+  out = await send({ id: 1 }, { text: '/profile + Сын: Daniil Shneyderis' });
+  assert.strictEqual(redisKV.callprofile, 'Я: Yevhen Shneyderis, email shneyderis@example.com\nСын: Daniil Shneyderis');
+
+  // the planner, the reviewer and the voice agent all get the saved details
+  planned = [];
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши сына к терапевту завтра утром' });
+  assert.ok(planned[0].system.includes('# Saved details of the person\n') && planned[0].system.includes('Сын: Daniil Shneyderis'));
+  assert.ok(!planned[0].system.includes('# Saved payment card') && !out[0].includes('Карта:'));
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
+  let known = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
+    .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
+  assert.ok(known.includes('# Saved details of Eugene') && known.includes('Сын: Daniil Shneyderis'));
+
+  // a card saved in the environment: used for a purchase, shown by its last digits only
+  Object.assign(process.env, { CALL_CARD_NUMBER: '5555 5555 5555 4444', CALL_CARD_EXPIRY: '12/27', CALL_CARD_CVV: '321',
+    CALL_CARD_NAME: 'YEVHEN SHNEYDERIS', CALL_CARD_BILLING: 'Carrer 1, Barcelona' });
+  out = await send({ id: 1 }, { text: '/profile' });
+  assert.ok(out[0].endsWith('Сохранённая карта: •••• 4444.') && !out[0].includes('5555'));
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши сына к терапевту завтра утром' });
+  assert.ok(!out[0].includes('Карта:')); // nothing to pay: the card stays out
+  planned = [];
+  out = await send({ id: 1 }, { text: '/call +34931234567 купи сыну абонемент' });
+  assert.ok(planned[0].system.includes('# Saved payment card'));
+  assert.ok(out[0].includes('Карта: •••• 4444, сохранённая (бот продиктует'));
+  assert.ok(!calls.some((c) => /5555|12\/27|321/.test(String(c.opts.body))));
+  assert.deepStrictEqual(Object.keys(redisKV).filter((k) => k.startsWith('callcard:')), []);
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
+  known = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
+    .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
+  assert.ok(known.includes('# Payment card\nNumber: 5555 5555 5555 4444\nExpires (month/year): 12/27\nSecurity code: 321\nName on card: YEVHEN SHNEYDERIS\nBilling address: Carrer 1, Barcelona\n'));
+  assert.ok(!calls.some((c) => c.url.includes('api.telegram.org') && String(c.opts.body).includes('5555')));
+
+  // a card written in the brief wins over the saved one; "без карты" keeps both out
+  out = await send({ id: 1 }, { text: '/call +34931234567 купи абонемент, карта 4111 1111 1111 1111 02/29 cvv 123' });
+  assert.ok(out[0].includes('Карта: •••• 1111 (бот продиктует'));
+  out = await send({ id: 1 }, { text: '/call +34931234567 купи абонемент без карты по телефону' });
+  assert.ok(!out[0].includes('Карта: ••••'));
+  for (const k of ['CALL_CARD_NUMBER', 'CALL_CARD_EXPIRY', 'CALL_CARD_CVV', 'CALL_CARD_NAME', 'CALL_CARD_BILLING']) delete process.env[k];
+  await send({ id: 1 }, { text: '/profile clear' });
+  assert.ok(!redisKV.callprofile);
+  for (const k of Object.keys(redisKV)) if (k.startsWith('callcard:')) delete redisKV[k];
 
   // ---------- /call by name ----------
   const usedWebSearch = () => calls.some((c) => c.url === 'https://api.openai.com/v1/responses');

@@ -174,6 +174,7 @@ const ADMIN_HELP = [
   '  Если в задании не хватает важного (например, даты), сначала спрошу. Ответ на итог звонка — перезвон с поправкой.',
   '  С номером: /call +34931234567 запиши меня к терапевту на следующую неделю, утром',
   '  По названию: /call позвони в ресторан Disfrutar в Барселоне, стол на двоих в пятницу в 21:00',
+  '/profile — мои данные для звонков (имена, телефоны, адреса), чтобы не писать их каждый раз',
   '/contacts — номера, которые бот запомнил',
   '/forget <название> — забыть номер',
 ].join('\n');
@@ -187,6 +188,7 @@ const COMMANDS = [
 
 const ADMIN_COMMANDS = [
   { command: 'call', description: 'Позвонить за меня: /call номер или название и задание' },
+  { command: 'profile', description: 'Мои данные для звонков, чтобы не писать их каждый раз' },
   { command: 'contacts', description: 'Номера, которые бот запомнил' },
   { command: 'forget', description: 'Забыть номер: /forget название' },
   { command: 'users', description: 'Кто добавлен через /join' },
@@ -299,18 +301,22 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   // Card details stop here: the planner model and the chat never get them. Only the voice agent
   // does, after the tap on "Звонить". Until then the card waits in the store (see calls.saveCard).
   const redacted = calls.redactCards(rawBrief);
-  const card = redacted.card || options.card || null;
+  let card = redacted.card || options.card || null;
   let brief = redacted.text;
   if (card && !brief.includes(calls.CARD_HIDDEN)) brief += `\nКарта для оплаты: ${calls.CARD_HIDDEN}`;
+  // What the owner saved once: details (/profile) and a card (Vercel environment).
+  const saved = card ? null : calls.savedCard();
+  const known = { profile: await calls.loadProfile(), hasSavedCard: Boolean(saved) };
   await tg('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
   const [review, planned] = await Promise.all([
     // A failed check must not stop a call: the plan is still shown and confirmed by hand.
-    calls.reviewBrief(chat, brief, previous).catch((e) => {
+    calls.reviewBrief(chat, brief, previous, known).catch((e) => {
       console.error('reviewBrief failed', e);
       return { blockers: [], warnings: [] };
     }),
-    calls.planCall(chat, brief, previous),
+    calls.planCall(chat, brief, previous, known),
   ]);
+  if (saved && planned.useSavedCard) card = saved;
   const reply = { message_id: msg.message_id, allow_sending_without_reply: true };
   const previousId = (previous && previous.conversationId) || '';
 
@@ -326,7 +332,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
         { text: '❌ Отмена', callback_data: 'call:no' },
       ]] },
     });
-    await calls.saveCard(chatId, asked && asked.message_id, card);
+    if (card && !card.saved) await calls.saveCard(chatId, asked && asked.message_id, card);
     return;
   }
 
@@ -350,6 +356,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   plan.previous = previousId;
   const useCard = Boolean(card) && plan.cardAllowed !== false;
   plan.cardLast4 = useCard ? card.number.slice(-4) : '';
+  plan.cardSaved = useCard && Boolean(card.saved);
   plan.warnings = [
     ...(plan.weakModel ? ['План составила запасная, слабая модель: основная не ответила. Проверь его внимательнее.'] : []),
     ...(card && !useCard ? [CARD_NOTE] : []),
@@ -367,7 +374,8 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
       { text: '❌ Отмена', callback_data: 'call:no' },
     ]] },
   });
-  if (useCard) await calls.saveCard(chatId, shown && shown.message_id, card);
+  // A saved card stays where it is; a card from the brief waits in the store for the tap.
+  if (useCard && !card.saved) await calls.saveCard(chatId, shown && shown.message_id, card);
   await calls.saveBrief(chatId, shown && shown.message_id, brief);
 }
 
@@ -535,7 +543,9 @@ async function handleCallback(query) {
   if (plan.cardLast4) {
     // From the store; without it, from the owner's own message that this plan answers.
     const replied = message.reply_to_message && message.reply_to_message.text;
-    plan.card = (await calls.takeCard(chatId, message.message_id)) || calls.redactCards(replied).card;
+    plan.card = plan.cardSaved
+      ? calls.savedCard()
+      : (await calls.takeCard(chatId, message.message_id)) || calls.redactCards(replied).card;
     if (!plan.card || plan.card.number.slice(-4) !== plan.cardLast4) {
       await answer('Нет данных карты.');
       await finish(CARD_GONE);
@@ -551,6 +561,7 @@ async function handleCallback(query) {
     plan.brief = (await calls.loadBrief(chatId, message.message_id))
       || (asked && asked.text && !(asked.from && asked.from.is_bot) ? calls.redactCards(asked.text).text : '');
     plan.earlier = await calls.loadCallChain(plan.previous);
+    plan.profile = await calls.loadProfile();
     const replyTo = message.reply_to_message && message.reply_to_message.message_id;
     await calls.startCall(plan, { chatId, replyTo });
     await finish('Звоню. Итог и расшифровку пришлю сюда.');
@@ -558,6 +569,51 @@ async function handleCallback(query) {
     console.error('startCall failed', e);
     await finish(`Не удалось начать звонок: ${e.message}`);
   }
+}
+
+const PROFILE_USAGE = [
+  'Профиль пуст. Напиши один раз то, что повторяется в заданиях, например:',
+  '',
+  '/profile Я: Yevhen Shneyderis, email …, телефон в США …',
+  'Сын: Daniil Shneyderis, дата рождения …',
+  'Домашний адрес (он же billing): …',
+  '',
+  '/profile + текст — дописать, /profile clear — стереть.',
+  'Карту сюда не пиши: она хранится в настройках Vercel (CALL_CARD_NUMBER и др.).',
+].join('\n');
+
+// "/profile": details the owner saves once so that briefs can be short.
+async function handleProfile(msg, arg) {
+  const chatId = msg.chat.id;
+  if (!store.isConfigured()) {
+    await sendText(chatId, 'Хранилище не настроено.');
+    return;
+  }
+  const text = arg.trim();
+  const card = calls.savedCard();
+  const cardLine = card ? `\n\nСохранённая карта: •••• ${card.number.slice(-4)}.` : '\n\nСохранённой карты нет.';
+  if (!text) {
+    const profile = await calls.loadProfile();
+    await sendLong(chatId, profile ? `Профиль:\n${profile}${cardLine}` : `${PROFILE_USAGE}${cardLine}`);
+    return;
+  }
+  if (/^(clear|очисти|очистить|стереть|удали)$/i.test(text)) {
+    await calls.saveProfile('');
+    await sendText(chatId, 'Профиль стёрт.');
+    return;
+  }
+  if (calls.redactCards(text).found) {
+    await sendText(chatId, 'Похоже, в тексте номер карты. В профиль карту не сохраняю: добавь её в настройках Vercel. Профиль не изменён.');
+    return;
+  }
+  const add = /^\+\s*/.test(text);
+  const next = add ? [await calls.loadProfile(), text.replace(/^\+\s*/, '')].filter(Boolean).join('\n') : text;
+  if (next.length > calls.PROFILE_MAX) {
+    await sendText(chatId, `Слишком длинно: ${next.length} знаков, можно до ${calls.PROFILE_MAX}. Профиль не изменён.`);
+    return;
+  }
+  await calls.saveProfile(next);
+  await sendText(chatId, `Профиль сохранён (${next.length} знаков). Теперь эти данные можно не писать в заданиях.`);
 }
 
 // "/contacts" and "/forget <name>": the numbers /call has remembered.
@@ -734,13 +790,14 @@ async function handleMessage(msg) {
     await handleAdmin(msg, command, arg);
     return;
   }
-  if (['call', 'contacts', 'forget'].includes(command)) {
+  if (['call', 'contacts', 'forget', 'profile'].includes(command)) {
     // Admin only: calls cost money and go out from the owner's phone number.
     if (!isAdmin(userId)) {
       await sendText(chatId, 'Только для админа.');
       return;
     }
     if (command === 'call') await handleCall(msg, arg);
+    else if (command === 'profile') await handleProfile(msg, arg);
     else await handleContacts(msg, command, arg);
     return;
   }
