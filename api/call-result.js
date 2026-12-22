@@ -36,27 +36,51 @@ function destination(data) {
   return chatId ? { chatId } : null;
 }
 
+// Keeps what a follow-up call needs and ties the bot's messages to the call,
+// so that a reply to any of them can start that follow-up. Best effort.
+async function remember(data, to, fields, messages) {
+  const id = data.conversation_id;
+  const old = (await calls.loadCallLog(id)) || {};
+  await calls.saveCallLog(id, {
+    // The task saved when the call started is complete; the one echoed by ElevenLabs is cut.
+    number: old.number || to.number || '',
+    task: old.task || to.task || '',
+    language: old.language || to.language || '',
+    ...fields,
+  });
+  for (const m of messages) {
+    if (m && m.message_id) await calls.linkMessage(to.chatId, m.message_id, id);
+  }
+}
+
 async function onTranscript(data) {
   const to = destination(data);
   if (!to) return;
   const head = `📞 Звонок${to.number ? ` на ${to.number}` : ''} завершён, ${duration((data.metadata || {}).call_duration_secs)}.`;
   const text = calls.formatTranscript(data.transcript);
   if (!calls.heardAnyone(data.transcript)) {
-    await bot.sendText(to.chatId, `${head}\nСобеседника не было слышно: возможно, автоответчик, меню или трубку сразу положили.`, to.replyTo);
-    if (text) await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo);
+    const note = 'Собеседника не было слышно: возможно, автоответчик, меню или трубку сразу положили.';
+    const first = await bot.sendText(to.chatId, `${head}\n${note}`, to.replyTo);
+    const rest = text ? await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo) : [];
+    await remember(data, to, { summary: note, transcript: text }, [first, rest[0]]);
     return;
   }
-  const summary = await calls.report(bot.chat, to.task, text);
-  await bot.sendLong(to.chatId, `${head}\n\n${summary}`, to.replyTo);
+  // The goal for the report is the full task saved at the start; the one echoed by ElevenLabs is cut.
+  const started = await calls.loadCallLog(data.conversation_id);
+  const summary = await calls.report(bot.chat, (started && started.task) || to.task, text);
+  const reported = await bot.sendLong(to.chatId, `${head}\n\n${summary}\n\nПерезвонить с поправкой: ответь на это сообщение.`, to.replyTo);
   // Same "🎤" prefix as transcribed voice notes, so /tr and /sum work on it as a reply.
-  await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo);
+  const transcript = await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo);
+  await remember(data, to, { summary, transcript: text }, [reported[0], transcript[0]]);
 }
 
 async function onFailure(data) {
   const to = destination(data);
   if (!to) return;
   const number = to.number || ((data.metadata || {}).body || {}).to_number || '';
-  await bot.sendText(to.chatId, `📞 Не дозвонился${number ? ` на ${number}` : ''}: ${calls.failureText(data)}.`, to.replyTo);
+  const reason = calls.failureText(data);
+  const sent = await bot.sendText(to.chatId, `📞 Не дозвонился${number ? ` на ${number}` : ''}: ${reason}.`, to.replyTo);
+  await remember(data, { ...to, number }, { summary: `Не дозвонился: ${reason}.` }, [sent]);
 }
 
 async function handler(req, res) {
