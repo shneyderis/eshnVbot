@@ -399,6 +399,7 @@ function mockRes() {
   assert.ok(override.prompt.prompt.includes('Hola, soy un asistente de IA y llamo de parte de Eugene.'));
   assert.ok(override.prompt.prompt.includes('Book a GP appointment') && override.prompt.prompt.includes('on behalf of Eugene'));
   assert.ok(override.prompt.prompt.includes('Never give or take payment card details'));
+  assert.ok(override.prompt.prompt.includes('never end the call while on hold'));
   assert.deepStrictEqual(dialBody.conversation_initiation_client_data.dynamic_variables, {
     tg_chat_id: '1', tg_reply_to: '5', call_number: '+34931234567', call_task: 'Book a GP appointment for tomorrow morning.',
     call_language: 'es',

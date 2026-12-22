@@ -100,6 +100,7 @@
    - **Agent settings → Security** → включить overrides: **System prompt** и **Agent language**.
    - Добавить языки, на которых будут звонки (японский, испанский и т. д.), и выбрать голос.
    - **First message** оставить пустым для каждого языка: на исходящем звонке первым говорит тот, кто снял трубку. Вступление бот берёт из задания. (Override первой фразы на бесплатном тарифе недоступен, поэтому он не используется.)
+   - **Agent settings → Advanced → End conversation after silence**: 300 секунд, не меньше. Оператор ставит на удержание, и при коротком значении ElevenLabs сам обрывает звонок посреди оформления. **Max conversation duration**: 1800.
    - **Tools → System tools** → включить **End conversation** (иначе агент не сможет сам положить трубку) и **Voicemail detection**.
    - Нажать **Publish**.
 3. **ElevenLabs → Telephony → Import number.** У ElevenLabs своих номеров нет, номер импортируется от оператора:
