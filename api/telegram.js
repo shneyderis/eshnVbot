@@ -79,11 +79,12 @@ function tg(method, body) {
   });
 }
 
-function sendText(chatId, text, replyTo) {
+function sendText(chatId, text, replyTo, markup) {
   return tg('sendMessage', {
     chat_id: chatId,
     text,
     reply_parameters: replyTo ? { message_id: replyTo, allow_sending_without_reply: true } : undefined,
+    reply_markup: markup,
   });
 }
 
@@ -174,6 +175,7 @@ const ADMIN_HELP = [
   '  Если в задании не хватает важного (например, даты), сначала спрошу. Ответ на итог звонка — перезвон с поправкой.',
   '  С номером: /call +34931234567 запиши меня к терапевту на следующую неделю, утром',
   '  По названию: /call позвони в ресторан Disfrutar в Барселоне, стол на двоих в пятницу в 21:00',
+  '/profile — мои данные для звонков (имена, телефоны, адреса), чтобы не писать их каждый раз',
   '/contacts — номера, которые бот запомнил',
   '/forget <название> — забыть номер',
 ].join('\n');
@@ -187,6 +189,7 @@ const COMMANDS = [
 
 const ADMIN_COMMANDS = [
   { command: 'call', description: 'Позвонить за меня: /call номер или название и задание' },
+  { command: 'profile', description: 'Мои данные для звонков, чтобы не писать их каждый раз' },
   { command: 'contacts', description: 'Номера, которые бот запомнил' },
   { command: 'forget', description: 'Забыть номер: /forget название' },
   { command: 'users', description: 'Кто добавлен через /join' },
@@ -299,18 +302,22 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   // Card details stop here: the planner model and the chat never get them. Only the voice agent
   // does, after the tap on "Звонить". Until then the card waits in the store (see calls.saveCard).
   const redacted = calls.redactCards(rawBrief);
-  const card = redacted.card || options.card || null;
+  let card = redacted.card || options.card || null;
   let brief = redacted.text;
   if (card && !brief.includes(calls.CARD_HIDDEN)) brief += `\nКарта для оплаты: ${calls.CARD_HIDDEN}`;
+  // What the owner saved once: details (/profile) and a card (Vercel environment).
+  const saved = card ? null : calls.savedCard();
+  const known = { profile: await calls.loadProfile(), hasSavedCard: Boolean(saved) };
   await tg('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
   const [review, planned] = await Promise.all([
     // A failed check must not stop a call: the plan is still shown and confirmed by hand.
-    calls.reviewBrief(chat, brief, previous).catch((e) => {
+    calls.reviewBrief(chat, brief, previous, known).catch((e) => {
       console.error('reviewBrief failed', e);
       return { blockers: [], warnings: [] };
     }),
-    calls.planCall(chat, brief, previous),
+    calls.planCall(chat, brief, previous, known),
   ]);
+  if (saved && planned.useSavedCard) card = saved;
   const reply = { message_id: msg.message_id, allow_sending_without_reply: true };
   const previousId = (previous && previous.conversationId) || '';
 
@@ -326,7 +333,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
         { text: '❌ Отмена', callback_data: 'call:no' },
       ]] },
     });
-    await calls.saveCard(chatId, asked && asked.message_id, card);
+    if (card && !card.saved) await calls.saveCard(chatId, asked && asked.message_id, card);
     return;
   }
 
@@ -350,6 +357,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   plan.previous = previousId;
   const useCard = Boolean(card) && plan.cardAllowed !== false;
   plan.cardLast4 = useCard ? card.number.slice(-4) : '';
+  plan.cardSaved = useCard && Boolean(card.saved);
   plan.warnings = [
     ...(plan.weakModel ? ['План составила запасная, слабая модель: основная не ответила. Проверь его внимательнее.'] : []),
     ...(card && !useCard ? [CARD_NOTE] : []),
@@ -367,7 +375,8 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
       { text: '❌ Отмена', callback_data: 'call:no' },
     ]] },
   });
-  if (useCard) await calls.saveCard(chatId, shown && shown.message_id, card);
+  // A saved card stays where it is; a card from the brief waits in the store for the tap.
+  if (useCard && !card.saved) await calls.saveCard(chatId, shown && shown.message_id, card);
   await calls.saveBrief(chatId, shown && shown.message_id, brief);
 }
 
@@ -477,19 +486,69 @@ function isCallBrief(msg, text) {
 }
 
 // Taps on the "Звонить / Отмена" buttons under a call plan.
+const FAILED_NOTE = 'Не удалось начать звонок:';
+const retryButtons = (data) => ({ inline_keyboard: [[
+  { text: '🔁 Перезвонить', callback_data: data },
+  { text: '❌ Отмена', callback_data: 'call:no' },
+]] });
+
+// Dials a plan that is complete (number, task, card and context already in it) and reports
+// on the message with the button. A call that did not start keeps its card and gets a
+// "Перезвонить" button, so one tap tries again.
+async function dial(plan, chatId, message, finish, retryData) {
+  const replyTo = message.reply_to_message && message.reply_to_message.message_id;
+  const keepCard = plan.card && !plan.card.saved ? plan.card : null;
+  try {
+    const conversationId = await calls.startCall(plan, { chatId, replyTo });
+    // If the call does not connect, the same card is needed for the retry (see redial).
+    await calls.saveCard(chatId, conversationId, keepCard);
+    await finish(retryData.startsWith('call:re') ? 'Звоню ещё раз. Итог и расшифровку пришлю сюда.' : 'Звоню. Итог и расшифровку пришлю сюда.');
+  } catch (e) {
+    console.error('startCall failed', e);
+    await calls.saveCard(chatId, retryData.startsWith('call:re:') ? retryData.slice(8) : message.message_id, keepCard);
+    await finish(`${FAILED_NOTE} ${e.message}`, retryButtons(retryData));
+  }
+}
+
+// "Перезвонить" under a call that did not connect: the same call again, from its record.
+async function redial(conversationId, chatId, message, answer, finish) {
+  const log = await calls.loadCallLog(conversationId);
+  if (!log || !log.number || !log.task) {
+    await answer('Нет данных звонка.');
+    await finish('Не нашёл данные этого звонка: они хранятся 30 дней и только при настроенном хранилище. Отправь задание заново.');
+    return;
+  }
+  const plan = { ...log, previous: log.previous || '' };
+  if (plan.cardLast4) {
+    plan.card = plan.cardSaved ? calls.savedCard() : await calls.takeCard(chatId, conversationId);
+    if (!plan.card || plan.card.number.slice(-4) !== plan.cardLast4) {
+      await answer('Нет данных карты.');
+      await finish(CARD_GONE);
+      return;
+    }
+  }
+  await answer('Звоню…');
+  plan.earlier = await calls.loadCallChain(plan.previous);
+  plan.profile = await calls.loadProfile();
+  await dial(plan, chatId, message, finish, `call:re:${conversationId}`);
+}
+
 async function handleCallback(query) {
-  const m = /^call:(go|no|asis)(?::[0-9a-f]{16})?$/.exec(query.data || '');
+  const m = /^call:(go|no|asis|re)(?::([\w-]{1,48}))?$/.exec(query.data || '');
   const message = query.message;
   const answer = (text) => tg('answerCallbackQuery', { callback_query_id: query.id, text }).catch(() => {});
   if (!m || !message || !message.chat) return answer();
   if (!isAdmin(query.from && query.from.id)) return answer('Только для админа.');
 
   const chatId = message.chat.id;
-  const finish = (note) => tg('editMessageText', {
+  // A note from an earlier failed attempt is replaced, not piled up.
+  const body = (message.text || '📞').split(`\n\n${FAILED_NOTE}`)[0];
+  const finish = (note, markup) => tg('editMessageText', {
     chat_id: chatId,
     message_id: message.message_id,
-    text: `${message.text || '📞'}\n\n${note}`.slice(0, 4096),
+    text: `${body}\n\n${note}`.slice(0, 4096),
     link_preview_options: { is_disabled: true },
+    reply_markup: markup,
   }).catch(() => {});
 
   // Taking the buttons away is the lock: Telegram refuses to remove them twice,
@@ -502,6 +561,10 @@ async function handleCallback(query) {
     return answer('Уже обработано.');
   }
 
+  if (m[1] === 're') {
+    await redial(m[2] || '', chatId, message, answer, finish);
+    return;
+  }
   if (m[1] === 'no') {
     await calls.takeCard(chatId, message.message_id); // a cancelled call keeps no card
     await answer('Отменено.');
@@ -535,7 +598,9 @@ async function handleCallback(query) {
   if (plan.cardLast4) {
     // From the store; without it, from the owner's own message that this plan answers.
     const replied = message.reply_to_message && message.reply_to_message.text;
-    plan.card = (await calls.takeCard(chatId, message.message_id)) || calls.redactCards(replied).card;
+    plan.card = plan.cardSaved
+      ? calls.savedCard()
+      : (await calls.takeCard(chatId, message.message_id)) || calls.redactCards(replied).card;
     if (!plan.card || plan.card.number.slice(-4) !== plan.cardLast4) {
       await answer('Нет данных карты.');
       await finish(CARD_GONE);
@@ -543,21 +608,60 @@ async function handleCallback(query) {
     }
   }
   await answer('Звоню…');
-  try {
-    await calls.rememberPlace(plan);
-    // The agent gets the owner's own words next to the planner's task, and everything known
-    // about the earlier calls: no fact depends on the planner having repeated it.
-    const asked = message.reply_to_message;
-    plan.brief = (await calls.loadBrief(chatId, message.message_id))
-      || (asked && asked.text && !(asked.from && asked.from.is_bot) ? calls.redactCards(asked.text).text : '');
-    plan.earlier = await calls.loadCallChain(plan.previous);
-    const replyTo = message.reply_to_message && message.reply_to_message.message_id;
-    await calls.startCall(plan, { chatId, replyTo });
-    await finish('Звоню. Итог и расшифровку пришлю сюда.');
-  } catch (e) {
-    console.error('startCall failed', e);
-    await finish(`Не удалось начать звонок: ${e.message}`);
+  await calls.rememberPlace(plan).catch(() => {});
+  // The agent gets the owner's own words next to the planner's task, and everything known
+  // about the earlier calls: no fact depends on the planner having repeated it.
+  const asked = message.reply_to_message;
+  plan.brief = (await calls.loadBrief(chatId, message.message_id))
+    || (asked && asked.text && !(asked.from && asked.from.is_bot) ? calls.redactCards(asked.text).text : '');
+  plan.earlier = await calls.loadCallChain(plan.previous);
+  plan.profile = await calls.loadProfile();
+  await dial(plan, chatId, message, finish, 'call:go');
+}
+
+const PROFILE_USAGE = [
+  'Профиль пуст. Напиши один раз то, что повторяется в заданиях, например:',
+  '',
+  '/profile Я: Yevhen Shneyderis, email …, телефон в США …',
+  'Сын: Daniil Shneyderis, дата рождения …',
+  'Домашний адрес (он же billing): …',
+  '',
+  '/profile + текст — дописать, /profile clear — стереть.',
+  'Карту сюда не пиши: она хранится в настройках Vercel (CALL_CARD_NUMBER и др.).',
+].join('\n');
+
+// "/profile": details the owner saves once so that briefs can be short.
+async function handleProfile(msg, arg) {
+  const chatId = msg.chat.id;
+  if (!store.isConfigured()) {
+    await sendText(chatId, 'Хранилище не настроено.');
+    return;
   }
+  const text = arg.trim();
+  const card = calls.savedCard();
+  const cardLine = card ? `\n\nСохранённая карта: •••• ${card.number.slice(-4)}.` : '\n\nСохранённой карты нет.';
+  if (!text) {
+    const profile = await calls.loadProfile();
+    await sendLong(chatId, profile ? `Профиль:\n${profile}${cardLine}` : `${PROFILE_USAGE}${cardLine}`);
+    return;
+  }
+  if (/^(clear|очисти|очистить|стереть|удали)$/i.test(text)) {
+    await calls.saveProfile('');
+    await sendText(chatId, 'Профиль стёрт.');
+    return;
+  }
+  if (calls.redactCards(text).found) {
+    await sendText(chatId, 'Похоже, в тексте номер карты. В профиль карту не сохраняю: добавь её в настройках Vercel. Профиль не изменён.');
+    return;
+  }
+  const add = /^\+\s*/.test(text);
+  const next = add ? [await calls.loadProfile(), text.replace(/^\+\s*/, '')].filter(Boolean).join('\n') : text;
+  if (next.length > calls.PROFILE_MAX) {
+    await sendText(chatId, `Слишком длинно: ${next.length} знаков, можно до ${calls.PROFILE_MAX}. Профиль не изменён.`);
+    return;
+  }
+  await calls.saveProfile(next);
+  await sendText(chatId, `Профиль сохранён (${next.length} знаков). Теперь эти данные можно не писать в заданиях.`);
 }
 
 // "/contacts" and "/forget <name>": the numbers /call has remembered.
@@ -734,13 +838,14 @@ async function handleMessage(msg) {
     await handleAdmin(msg, command, arg);
     return;
   }
-  if (['call', 'contacts', 'forget'].includes(command)) {
+  if (['call', 'contacts', 'forget', 'profile'].includes(command)) {
     // Admin only: calls cost money and go out from the owner's phone number.
     if (!isAdmin(userId)) {
       await sendText(chatId, 'Только для админа.');
       return;
     }
     if (command === 'call') await handleCall(msg, arg);
+    else if (command === 'profile') await handleProfile(msg, arg);
     else await handleContacts(msg, command, arg);
     return;
   }
