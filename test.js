@@ -392,7 +392,7 @@ function mockRes() {
     tg_chat_id: '1', tg_reply_to: '5', call_number: '+34931234567', call_task: 'Book a GP appointment for tomorrow morning.',
     call_language: 'es',
   });
-  assert.ok(override.prompt.prompt.includes('Do not accept any alternative') && !override.prompt.prompt.includes('# Earlier call'));
+  assert.ok(override.prompt.prompt.includes('Use judgment the way a sensible personal assistant would') && !override.prompt.prompt.includes('# Earlier call'));
   assert.ok(tgCalls('editMessageText')[0].text.endsWith('Звоню. Итог и расшифровку пришлю сюда.'));
 
   // second tap on the same message does not dial again
