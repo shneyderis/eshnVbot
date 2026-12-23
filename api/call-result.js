@@ -109,7 +109,10 @@ async function onTranscript(data) {
   // The report for the owner and the review that feeds the notebook are written side by side.
   const [summary, review] = await Promise.all([
     calls.report(bot.chat, task, text),
-    calls.learn(bot.chat, { number, task, brief: started.brief, playbook: started.playbook, transcript: text, ended: meta.termination_reason })
+    calls.learn(bot.chat, {
+      number, task, brief: started.brief, playbook: started.playbook, transcript: text, ended: meta.termination_reason,
+      card: started.cardLast4 ? (started.cardSaved ? 'saved' : 'brief') : '',
+    })
       .catch((e) => { console.error('learn failed', e); return { analysis: [], fresh: [] }; }),
   ]);
   const kept = await remember(data, to, { summary, transcript: text });

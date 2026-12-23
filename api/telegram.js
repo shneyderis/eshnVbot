@@ -332,7 +332,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   if (!previous && !fresh) previous = await calls.recentCall(calls.numberIn(brief));
   // What earlier calls taught: about this number, if the brief or the earlier call names it, and in general.
   const lessons = await calls.loadLessons((previous && previous.number) || calls.numberIn(brief));
-  const known = { profile: await calls.loadProfile(), hasSavedCard: Boolean(saved), lessons };
+  const known = { profile: await calls.loadProfile(), hasSavedCard: Boolean(saved), savedCard: saved, lessons };
   await tg('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
   const [review, planned] = await Promise.all([
     // A failed check must not stop a call: the plan is still shown and confirmed by hand.
@@ -802,10 +802,11 @@ async function handleLessons(msg, command, arg) {
     return;
   }
   const text = arg.trim();
-  const del = /^(?:del|delete|удали|удалить)\s+(\d+)$/i.exec(text);
+  // "/lessons del 3 5 7": numbers as the list shows them, any amount at once
+  const del = /^(?:del|delete|удали|удалить)\s+(\d+(?:[\s,]+\d+)*)$/i.exec(text);
   if (del) {
-    const gone = await calls.dropLesson(Number(del[1]));
-    await sendText(chatId, gone ? `Удалил: ${gone}` : 'Нет урока с таким номером. Список: /lessons');
+    const gone = await calls.dropLessons(del[1].split(/[\s,]+/).map(Number));
+    await sendLong(chatId, gone.length ? `Удалил:\n${gone.map((n) => `• ${n}`).join('\n')}` : 'Нет уроков с такими номерами. Список: /lessons');
     return;
   }
   if (/^(clear|очисти|очистить|стереть)$/i.test(text)) {
