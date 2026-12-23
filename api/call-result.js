@@ -76,11 +76,20 @@ async function onTranscript(data) {
   // The call took place: a card kept for a retry is not needed any more.
   await calls.takeCard(to.chatId, data.conversation_id);
   const started = await calls.loadCallLog(data.conversation_id);
-  const summary = await calls.report(bot.chat, (started && started.task) || to.task, text);
+  const task = (started && started.task) || to.task;
+  // The report for the owner and the notebook for the next call are written side by side.
+  const [summary, learned] = await Promise.all([
+    calls.report(bot.chat, task, text),
+    calls.learn(bot.chat, { number: (started && started.number) || to.number, task, playbook: started && started.playbook, transcript: text })
+      .catch((e) => { console.error('learn failed', e); return []; }),
+  ]);
   const reported = await bot.sendLong(to.chatId, `${head}\n\n${summary}\n\nПерезвонить с поправкой: ответь на это сообщение.`, to.replyTo);
   // Same "🎤" prefix as transcribed voice notes, so /tr and /sum work on it as a reply.
   const transcript = await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo);
   await remember(data, to, { summary, transcript: text }, [reported[0], transcript[0]]);
+  if (learned.length) {
+    await bot.sendLong(to.chatId, `📓 Запомнил на будущее:\n${learned.map((n) => `• ${n}`).join('\n')}\n\nВсе уроки: /lessons. Лишний можно удалить, своё правило добавить: /lesson <текст>.`, to.replyTo);
+  }
 }
 
 async function onFailure(data) {
