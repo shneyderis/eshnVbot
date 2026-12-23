@@ -327,7 +327,9 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   // A fresh brief about a number called in the last days gets those calls as context by itself,
   // so that "the same details as before" has something behind it. The planner decides whether
   // the brief continues them.
-  if (!previous && !options.fresh) previous = await calls.recentCall(calls.numberIn(brief));
+  // "с нуля" / "новая задача" in the brief: start clean, attach nothing.
+  const fresh = options.fresh || /(?:^|[\s,.;:(])(?:с нуля|без истории|новая задача)(?=$|[\s,.;:)!])/i.test(brief);
+  if (!previous && !fresh) previous = await calls.recentCall(calls.numberIn(brief));
   // What earlier calls taught: about this number, if the brief or the earlier call names it, and in general.
   const lessons = await calls.loadLessons((previous && previous.number) || calls.numberIn(brief));
   const known = { profile: await calls.loadProfile(), hasSavedCard: Boolean(saved), lessons };
@@ -396,7 +398,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
     reply_markup: { inline_keyboard: [
       [{ text: '✅ Звонить', callback_data: 'call:go' }, { text: '❌ Отмена', callback_data: 'call:no' }],
       // the hidden half of the plan: the script the voice agent will follow
-      ...(plan.playbook ? [[{ text: '🔍 Сценарий для агента', callback_data: 'call:show' }]] : []),
+      [{ text: '🔍 Что получит агент', callback_data: 'call:show' }],
     ] },
   });
   await calls.savePlaybook(chatId, shown && shown.message_id, plan.playbook);
@@ -597,12 +599,25 @@ async function handleCallback(query) {
     return;
   }
   if (m[1] === 'show') {
-    // Looking is not acting: the plan keeps its buttons.
-    const playbook = await calls.loadPlaybook(chatId, message.message_id);
-    await answer(playbook ? '' : 'Сценарий не сохранился.');
-    if (playbook) {
-      await sendLong(chatId, `🔍 Сценарий для агента (скрытая часть плана). Он также получит твои слова дословно, профиль, уроки и общие правила.\n\n${playbook}`, message.message_id);
+    // Looking is not acting: the plan keeps its buttons. The file is word for word what the voice
+    // agent would get if "Звонить" were pressed now, with the card details blanked out.
+    const shown = calls.parsePlan(message.text);
+    if (!shown) {
+      await answer('Не смог прочитать план.');
+      return;
     }
+    await answer('Отправляю файл…');
+    await fillPlan(shown, chatId, message);
+    if (shown.cardLast4) shown.card = { number: `•••• •••• •••• ${shown.cardLast4}`, expiry: 'скрыт', cvv: 'скрыт', name: 'скрыто', billing: 'скрыт' };
+    const text = [
+      'Это всё, что получит голосовой агент для этого звонка: задание, сценарий, уроки, твои слова, прошлые звонки, профиль и общие правила.',
+      'Данные карты здесь скрыты; агент получит настоящие.',
+      '',
+      '----------------------------------------',
+      '',
+      calls.agentPrompt(shown),
+    ].join('\n');
+    await sendFile(chatId, 'agent-instructions.txt', text, message.message_id, 'Скрытая часть плана: что получит агент');
     return;
   }
 
@@ -664,8 +679,14 @@ async function handleCallback(query) {
   }
   await answer('Звоню…');
   await calls.rememberPlace(plan).catch(() => {});
-  // The agent gets the owner's own words next to the planner's task, and everything known
-  // about the earlier calls: no fact depends on the planner having repeated it.
+  await fillPlan(plan, chatId, message);
+  await dial(plan, chatId, message, finish, 'call:go');
+}
+
+// Everything the voice agent gets besides the plan in the message: the owner's own words next to
+// the planner's task, the script, the earlier calls, the saved details and the lessons. No fact
+// depends on the planner having repeated it.
+async function fillPlan(plan, chatId, message) {
   const asked = message.reply_to_message;
   plan.brief = (await calls.loadBrief(chatId, message.message_id))
     || (asked && asked.text && !(asked.from && asked.from.is_bot) ? calls.redactCards(asked.text).text : '');
@@ -673,7 +694,6 @@ async function handleCallback(query) {
   plan.profile = await calls.loadProfile();
   plan.playbook = await calls.loadPlaybook(chatId, message.message_id);
   plan.lessons = await calls.loadLessons(plan.number);
-  await dial(plan, chatId, message, finish, 'call:go');
 }
 
 const PROFILE_USAGE = [

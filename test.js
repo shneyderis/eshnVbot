@@ -926,18 +926,32 @@ function mockRes() {
   assert.ok(!out[0].includes('Автомату сказать')); // the plan stays short: the script is not in it
   let rows = tgCalls('sendMessage')[0].reply_markup.inline_keyboard;
   assert.deepStrictEqual(rows.map((r) => r.map((b) => b.callback_data)), [['call:go', 'call:no'], ['call:show']]);
-  // looking at it does not use up the plan
+  // the hidden half comes as a file: word for word what the agent will get. Looking does not use up the plan
+  sentFiles = [];
   await press({ id: 1 }, 'call:show', out[0], scripted);
-  assert.ok(tgCalls('sendMessage')[0].text.endsWith('1. Автомату сказать "Agent".\n2. Назвать фамилию по буквам.'));
+  assert.ok(sentFiles.length === 1 && sentFiles[0].name === 'agent-instructions.txt');
+  assert.ok(sentFiles[0].text.includes('# Script for this call') && sentFiles[0].text.includes('2. Назвать фамилию по буквам.'));
+  assert.ok(sentFiles[0].text.includes('# What the person asked, in their own words') && sentFiles[0].text.includes('# Rules'));
   assert.strictEqual(tgCalls('editMessageReplyMarkup').length, 0);
   await press({ id: 1 }, 'call:go', out[0], scripted);
   let scriptedPrompt = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
     .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
   assert.ok(scriptedPrompt.includes('# Script for this call') && scriptedPrompt.includes('2. Назвать фамилию по буквам.'));
+  // the file showed exactly that
+  assert.ok(sentFiles[0].text.endsWith(scriptedPrompt));
   assert.ok(JSON.parse(redisKV[`calllog:conv_${dialed}`]).playbook.startsWith('1. Автомату'));
-  // a plan without a script has no such button
-  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
-  assert.strictEqual(tgCalls('sendMessage')[0].reply_markup.inline_keyboard.length, 1);
+  // with a card in the plan the file shows where it goes, never the card itself
+  out = await send({ id: 1 }, { text: '/call +34931234567 купи абонемент, карта 4111 1111 1111 1111 02/29 cvv 123' });
+  sentFiles = [];
+  const cardPlanId = tgMessageId;
+  await press({ id: 1 }, 'call:show', out[0], cardPlanId);
+  assert.ok(sentFiles[0].text.includes('Number: •••• •••• •••• 1111') && !/4111|02\/29/.test(sentFiles[0].text));
+  assert.ok(redisKV[`callcard:1:${cardPlanId}`]); // and the card still waits for "Звонить"
+  delete redisKV[`callcard:1:${cardPlanId}`];
+  // "с нуля" in a brief: the earlier calls to this number are not attached
+  planned = [];
+  out = await send({ id: 1 }, { text: '/call +34931234567 новая задача: запиши меня к терапевту завтра утром' });
+  assert.ok(!planned[0].system.includes('# Earlier calls') && !out[0].includes('Продолжение звонка'));
 
   // ---------- lessons: what calls teach, and the owner's own rules ----------
   redisHashes.calllessons = {};
