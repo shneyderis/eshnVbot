@@ -38,7 +38,8 @@ function destination(data) {
 
 // Keeps what a follow-up call needs and ties the bot's messages to the call,
 // so that a reply to any of them can start that follow-up. Best effort.
-async function remember(data, to, fields, messages) {
+// Keeps what a follow-up call needs. Best effort; returns whether the record is really there.
+async function remember(data, to, fields) {
   const id = data.conversation_id;
   const old = (await calls.loadCallLog(id)) || {};
   await calls.saveCallLog(id, {
@@ -48,8 +49,13 @@ async function remember(data, to, fields, messages) {
     language: old.language || to.language || '',
     ...fields,
   });
+  return Boolean(await calls.loadCallLog(id));
+}
+
+// Ties the bot's messages to the call, so that a reply to any of them can start a follow-up.
+async function link(data, to, messages) {
   for (const m of messages) {
-    if (m && m.message_id) await calls.linkMessage(to.chatId, m.message_id, id);
+    if (m && m.message_id) await calls.linkMessage(to.chatId, m.message_id, data.conversation_id);
   }
 }
 
@@ -60,36 +66,68 @@ function redialButton(data) {
   return { inline_keyboard: [[{ text: '🔁 Перезвонить', callback_data: `call:re:${id}` }]] };
 }
 
+// The transcript is not poured into the chat: a button sends it as a file (see "tx" in telegram.js).
+function transcriptButton(data) {
+  return { text: '📄 Расшифровка файлом', callback_data: `call:tx:${data.conversation_id}` };
+}
+
+// Sends a long text, with buttons under its last part.
+async function sendWithButtons(chatId, text, replyTo, markup) {
+  const parts = bot.chunk(text);
+  const sent = [];
+  for (let i = 0; i < parts.length; i++) {
+    sent.push(await bot.sendText(chatId, parts[i], i === 0 ? replyTo : undefined, i === parts.length - 1 ? markup : undefined));
+  }
+  return sent;
+}
+
 async function onTranscript(data) {
   const to = destination(data);
   if (!to) return;
-  const head = `📞 Звонок${to.number ? ` на ${to.number}` : ''} завершён, ${duration((data.metadata || {}).call_duration_secs)}.`;
+  const meta = data.metadata || {};
+  const head = `📞 Звонок${to.number ? ` на ${to.number}` : ''} завершён, ${duration(meta.call_duration_secs)}.`;
   const text = calls.formatTranscript(data.transcript);
+  const buttonId = /^[\w-]{1,48}$/.test(data.conversation_id || '');
   if (!calls.heardAnyone(data.transcript)) {
     const note = 'Собеседника не было слышно: возможно, автоответчик, меню или трубку сразу положили.';
-    const first = await bot.sendText(to.chatId, `${head}\n${note}`, to.replyTo, redialButton(data));
-    const rest = text ? await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo) : [];
-    await remember(data, to, { summary: note, transcript: text }, [first, rest[0]]);
+    const kept = await remember(data, to, { summary: note, transcript: text });
+    const rows = [
+      ...(redialButton(data) ? redialButton(data).inline_keyboard : []),
+      ...(kept && text && buttonId ? [[transcriptButton(data)]] : []),
+    ];
+    const first = await bot.sendText(to.chatId, `${head}\n${note}`, to.replyTo, rows.length ? { inline_keyboard: rows } : undefined);
+    const rest = text && !kept ? await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo) : [];
+    await link(data, to, [first, rest[0]]);
     return;
   }
-  // The goal for the report is the full task saved at the start; the one echoed by ElevenLabs is cut.
   // The call took place: a card kept for a retry is not needed any more.
   await calls.takeCard(to.chatId, data.conversation_id);
-  const started = await calls.loadCallLog(data.conversation_id);
-  const task = (started && started.task) || to.task;
-  // The report for the owner and the notebook for the next call are written side by side.
-  const [summary, learned] = await Promise.all([
+  // The goal for the report is the full task saved at the start; the one echoed by ElevenLabs is cut.
+  const started = (await calls.loadCallLog(data.conversation_id)) || {};
+  const task = started.task || to.task;
+  const number = started.number || to.number;
+  // The report for the owner and the review that feeds the notebook are written side by side.
+  const [summary, review] = await Promise.all([
     calls.report(bot.chat, task, text),
-    calls.learn(bot.chat, { number: (started && started.number) || to.number, task, playbook: started && started.playbook, transcript: text })
-      .catch((e) => { console.error('learn failed', e); return []; }),
+    calls.learn(bot.chat, { number, task, brief: started.brief, playbook: started.playbook, transcript: text, ended: meta.termination_reason })
+      .catch((e) => { console.error('learn failed', e); return { analysis: [], fresh: [] }; }),
   ]);
-  const reported = await bot.sendLong(to.chatId, `${head}\n\n${summary}\n\nПерезвонить с поправкой: ответь на это сообщение.`, to.replyTo);
-  // Same "🎤" prefix as transcribed voice notes, so /tr and /sum work on it as a reply.
-  const transcript = await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo);
-  await remember(data, to, { summary, transcript: text }, [reported[0], transcript[0]]);
-  if (learned.length) {
-    await bot.sendLong(to.chatId, `📓 Запомнил на будущее:\n${learned.map((n) => `• ${n}`).join('\n')}\n\nВсе уроки: /lessons. Лишний можно удалить, своё правило добавить: /lesson <текст>.`, to.replyTo);
+  const kept = await remember(data, to, { summary, transcript: text });
+  await calls.markRecent(number, data.conversation_id);
+  const report = `${head}\n\n${summary}\n\nПерезвонить с поправкой: ответь на это сообщение.`;
+  let messages;
+  if (kept && buttonId) {
+    messages = await sendWithButtons(to.chatId, report, to.replyTo, { inline_keyboard: [[transcriptButton(data)]] });
+  } else {
+    // Nowhere to keep the transcript for the button: it goes into the chat as before.
+    messages = [...await bot.sendLong(to.chatId, report, to.replyTo), ...await bot.sendLong(to.chatId, `🎤 ${text}`, to.replyTo)];
   }
+  await link(data, to, messages);
+  const debrief = [
+    review.analysis.length ? `🔎 Разбор звонка:\n${review.analysis.map((n) => `• ${n}`).join('\n')}` : '',
+    review.fresh.length ? `📓 Запомнил на будущее:\n${review.fresh.map((n) => `• ${n}`).join('\n')}\n\nВсе уроки: /lessons. Лишний можно удалить, своё правило добавить: /lesson <текст>.` : '',
+  ].filter(Boolean).join('\n\n');
+  if (debrief) await bot.sendLong(to.chatId, debrief, to.replyTo);
 }
 
 async function onFailure(data) {
@@ -98,7 +136,8 @@ async function onFailure(data) {
   const number = to.number || ((data.metadata || {}).body || {}).to_number || '';
   const reason = calls.failureText(data);
   const sent = await bot.sendText(to.chatId, `📞 Не дозвонился${number ? ` на ${number}` : ''}: ${reason}.`, to.replyTo, redialButton(data));
-  await remember(data, { ...to, number }, { summary: `Не дозвонился: ${reason}.` }, [sent]);
+  await remember(data, { ...to, number }, { summary: `Не дозвонился: ${reason}.` });
+  await link(data, to, [sent]);
 }
 
 async function handler(req, res) {

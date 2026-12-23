@@ -79,6 +79,19 @@ function tg(method, body) {
   });
 }
 
+// Sends text as a .txt document: a long transcript is easier to keep and read as a file.
+async function sendFile(chatId, filename, text, replyTo, caption) {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  if (caption) form.append('caption', caption.slice(0, 1000));
+  if (replyTo) form.append('reply_parameters', JSON.stringify({ message_id: replyTo, allow_sending_without_reply: true }));
+  form.append('document', new Blob([text], { type: 'text/plain; charset=utf-8' }), filename);
+  const r = await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendDocument`, { method: 'POST', body: form });
+  const data = await r.json().catch(() => ({}));
+  if (!data.ok) throw new Error(`Telegram sendDocument: ${data.description || r.status}`);
+  return data.result;
+}
+
 function sendText(chatId, text, replyTo, markup) {
   return tg('sendMessage', {
     chat_id: chatId,
@@ -311,6 +324,10 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   if (card && !brief.includes(calls.CARD_HIDDEN)) brief += `\nКарта для оплаты: ${calls.CARD_HIDDEN}`;
   // What the owner saved once: details (/profile) and a card (Vercel environment).
   const saved = card ? null : await calls.savedCard();
+  // A fresh brief about a number called in the last days gets those calls as context by itself,
+  // so that "the same details as before" has something behind it. The planner decides whether
+  // the brief continues them.
+  if (!previous && !options.fresh) previous = await calls.recentCall(calls.numberIn(brief));
   // What earlier calls taught: about this number, if the brief or the earlier call names it, and in general.
   const lessons = await calls.loadLessons((previous && previous.number) || calls.numberIn(brief));
   const known = { profile: await calls.loadProfile(), hasSavedCard: Boolean(saved), lessons };
@@ -543,7 +560,7 @@ async function redial(conversationId, chatId, message, answer, finish) {
 }
 
 async function handleCallback(query) {
-  const m = /^call:(go|no|asis|re|show)(?::([\w-]{1,48}))?$/.exec(query.data || '');
+  const m = /^call:(go|no|asis|re|show|tx)(?::([\w-]{1,48}))?$/.exec(query.data || '');
   const message = query.message;
   const answer = (text) => tg('answerCallbackQuery', { callback_query_id: query.id, text }).catch(() => {});
   if (!m || !message || !message.chat) return answer();
@@ -560,6 +577,25 @@ async function handleCallback(query) {
     reply_markup: markup,
   }).catch(() => {});
 
+  if (m[1] === 'tx') {
+    // The transcript of a call, as a file. The button stays: it can be asked for again.
+    const log = await calls.loadCallLog(m[2] || '');
+    if (!log || !log.transcript) {
+      await answer('Расшифровка не сохранилась: они хранятся 30 дней.');
+      return;
+    }
+    await answer('Отправляю файл…');
+    const body = [
+      `Звонок на ${log.number || '?'}`,
+      log.brief ? `\nЗадание (твои слова):\n${log.brief}` : '',
+      log.task ? `\nЗадание агенту:\n${log.task}` : '',
+      log.playbook ? `\nСценарий для агента:\n${log.playbook}` : '',
+      log.summary ? `\nИтог:\n${log.summary}` : '',
+      `\nРасшифровка:\n${log.transcript}`,
+    ].filter(Boolean).join('\n');
+    await sendFile(chatId, `call-${String(log.number || '').replace(/\D/g, '') || 'transcript'}.txt`, body, message.message_id, 'Расшифровка звонка');
+    return;
+  }
   if (m[1] === 'show') {
     // Looking is not acting: the plan keeps its buttons.
     const playbook = await calls.loadPlaybook(chatId, message.message_id);
@@ -763,15 +799,18 @@ async function handleLessons(msg, command, arg) {
       await sendText(chatId, 'Похоже, в тексте номер карты. Урок не сохранил, сообщение удалил.');
       return;
     }
-    // "/lesson +1 800 872 7245 сразу говорить Agent": a rule about that number only
+    // "/lesson +1 800 872 7245 сразу говорить Agent": a rule about that number only;
+    // "/lesson план: ..." is a rule for composing plans, not for the call itself
     const number = calls.leadingNumber(text);
-    const rule = number ? text.replace(/^\s*(?:\+|00)[\d\s().\-]{6,24}\d\s*/, '') : text;
+    const forPlan = !number && /^план\s*[:\-–—]\s*/i.test(text);
+    const rule = (number ? text.replace(/^\s*(?:\+|00)[\d\s().\-]{6,24}\d\s*/, '') : text.replace(/^план\s*[:\-–—]\s*/i, '')).trim();
     if (!rule) {
-      await sendText(chatId, 'После номера напиши само правило.');
+      await sendText(chatId, 'Напиши само правило.');
       return;
     }
-    await calls.addLesson(rule, number);
-    await sendText(chatId, `Запомнил${number ? ` для ${number}` : ' для всех звонков'}: ${rule}\nЭто твоё правило (★): бот его не меняет и не удаляет сам.`);
+    await calls.addLesson(rule, number, forPlan ? 'planner' : '');
+    const where = number ? ` для ${number}` : forPlan ? ' для составления планов' : ' для всех звонков';
+    await sendText(chatId, `Запомнил${where}: ${rule}\nЭто твоё правило (★): бот его не меняет и не удаляет сам.`);
     return;
   }
   const lists = await calls.allLessons();
@@ -782,11 +821,11 @@ async function handleLessons(msg, command, arg) {
   let n = 0;
   const lines = [];
   for (const list of lists) {
-    lines.push(list.field === 'general' ? 'Для всех звонков:' : `Для ${list.number || list.field}:`);
+    lines.push(list.field === 'general' ? 'Для всех звонков:' : list.field === 'planner' ? 'Как составлять план и сценарий:' : `Для ${list.number || list.field}:`);
     for (const note of list.notes) lines.push(`${++n}. ${note}`);
     lines.push('');
   }
-  lines.push('★ — твои правила. Удалить: /lessons del <номер>. Добавить: /lesson <текст>.');
+  lines.push('★ — твои правила. Удалить: /lessons del <номер>. Добавить: /lesson <текст>, для плана: /lesson план: <текст>.');
   await sendLong(chatId, lines.join('\n'));
 }
 
@@ -1100,6 +1139,7 @@ async function handler(req, res) {
 }
 
 module.exports = handler;
+module.exports.sendFile = sendFile;
 module.exports.pickFile = pickFile;
 module.exports.pickImage = pickImage;
 module.exports.uploadName = uploadName;
