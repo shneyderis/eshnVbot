@@ -88,6 +88,7 @@ const unlocked = new Set(); // plan messages whose buttons were already removed
 const redisHashes = { users: {}, contacts: {}, calllessons: {} };
 let learnAnswer = null; // what the mocked model writes into the notebook after a call; null: nothing new
 let claudeAsked = []; // requests to the Anthropic API
+let sentFiles = []; // documents the bot sent
 const redisBanned = new Set();
 const redisKV = {}; // plain keys used by /call
 let tgMessageId = 1000; // ids of the messages the mocked Telegram "sends"
@@ -132,6 +133,11 @@ global.fetch = async (url, opts = {}) => {
     return json({ ok: true, result: {} });
   }
   if (url.includes('/answerCallbackQuery') || url.includes('/deleteMessage')) return json({ ok: true, result: {} });
+  if (url.includes('/sendDocument')) {
+    const file = opts.body.get('document');
+    sentFiles.push({ chat_id: opts.body.get('chat_id'), name: file.name, text: await file.text(), caption: opts.body.get('caption') });
+    return json({ ok: true, result: { message_id: ++tgMessageId } });
+  }
   if (url.includes('/editMessageReplyMarkup')) {
     // like Telegram: removing buttons that are already gone is an error
     const id = JSON.parse(opts.body).message_id;
@@ -175,7 +181,7 @@ global.fetch = async (url, opts = {}) => {
       assert.ok(img.image_url.url.startsWith('data:image/jpeg;base64,'));
       return json({ choices: [{ message: { content: img.image_url.url.endsWith('AQID') ? 'Текст с картинки' : 'NO_TEXT' } }] });
     }
-    const thinking = /^(You check a brief|You prepare a phone call|Report on a phone call|You keep the notebook)/.test(body.messages[0].content);
+    const thinking = /^(You check a brief|You prepare a phone call|Report on a phone call|You review a phone call)/.test(body.messages[0].content);
     if (thinking && body.model === 'gpt-5.6-sol') {
       // the thinking part of a call runs on the strong model, without a temperature
       assert.ok(!('temperature' in body) && body.reasoning_effort === 'low');
@@ -188,10 +194,10 @@ global.fetch = async (url, opts = {}) => {
       return json({ choices: [{ message: { content: 'Итог: цель достигнута.\n- Запись на завтра, 10:00' } }] });
     }
     assert.deepStrictEqual(body.response_format, { type: 'json_object' });
-    if (body.messages[0].content.startsWith('You keep the notebook')) {
+    if (body.messages[0].content.startsWith('You review a phone call')) {
       const notes = (title) => (new RegExp(`Notes so far, "${title}":\\n([\\s\\S]*?)(?:\\n\\n|$)`).exec(body.messages[1].content)[1]
         .split('\n').filter((l) => l.startsWith('- ')).map((l) => l.slice(2)));
-      const now = { place: notes('place'), general: notes('general') };
+      const now = { analysis_ru: [], place: notes('place'), general: notes('general'), planner: notes('planner') };
       return json({ choices: [{ message: { content: JSON.stringify(learnAnswer ? learnAnswer(now, body.messages[1].content) : now) } }] });
     }
     if (body.messages[0].content.startsWith('You check a brief')) {
@@ -771,14 +777,25 @@ function mockRes() {
 
   hooked = await hook(done);
   assert.strictEqual(hooked.status, 200);
-  assert.strictEqual(hooked.texts.length, 2);
-  const reportId = tgMessageId - 1; // the report, then the transcript
+  // one message: the report. The transcript is not poured into the chat, a button sends it as a file
+  assert.strictEqual(hooked.texts.length, 1);
+  const reportId = tgMessageId;
   const reportText = hooked.texts[0];
   assert.ok(reportText.endsWith('Перезвонить с поправкой: ответь на это сообщение.'));
   assert.ok(hooked.texts[0].startsWith('📞 Звонок на +34931234567 завершён, 1:15.') && hooked.texts[0].includes('Итог: цель достигнута.'));
-  assert.ok(hooked.texts[1].startsWith('🎤 Бот: Hola') && hooked.texts[1].includes('Собеседник: Sí, mañana a las 10.'));
+  assert.deepStrictEqual(tgCalls('sendMessage')[0].reply_markup.inline_keyboard, [[{ text: '📄 Расшифровка файлом', callback_data: 'call:tx:conv_1' }]]);
   assert.strictEqual(tgCalls('sendMessage')[0].chat_id, '1');
   assert.strictEqual(tgCalls('sendMessage')[0].reply_parameters.message_id, 5);
+  sentFiles = [];
+  await press({ id: 42 }, 'call:tx:conv_1', reportText, reportId);
+  assert.strictEqual(sentFiles.length, 0);
+  await press({ id: 1 }, 'call:tx:conv_1', reportText, reportId);
+  assert.ok(sentFiles.length === 1 && sentFiles[0].name === 'call-34931234567.txt' && sentFiles[0].chat_id === '1');
+  assert.ok(sentFiles[0].text.startsWith('Звонок на +34931234567') && sentFiles[0].text.includes('Задание агенту:\nBook a GP appointment for tomorrow morning.'));
+  assert.ok(sentFiles[0].text.includes('Расшифровка:\nБот: Hola') && sentFiles[0].text.includes('Собеседник: Sí, mañana a las 10.'));
+  assert.strictEqual(tgCalls('editMessageReplyMarkup').length, 0); // the button stays for another time
+  await press({ id: 1 }, 'call:tx:conv_none', reportText, reportId);
+  assert.strictEqual(sentFiles.length, 1);
 
   // ElevenLabs retry of the same event is not reported twice
   hooked = await hook(done);
@@ -830,7 +847,7 @@ function mockRes() {
   // a follow-up of the follow-up still knows the first call
   const secondId = `conv_${dialed}`;
   hooked = await hook({ ...done, data: { ...done.data, conversation_id: secondId } });
-  out = await send({ id: 1 }, { text: 'и спроси про парковку', reply_to_message: fromBot(tgMessageId - 1, hooked.texts[0]) });
+  out = await send({ id: 1 }, { text: 'и спроси про парковку', reply_to_message: fromBot(tgMessageId, hooked.texts[0]) });
   assert.ok(out[0].includes(`Продолжение звонка: ${secondId}`));
   await press({ id: 1 }, 'call:go', out[0], tgMessageId);
   const third = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
@@ -847,9 +864,7 @@ function mockRes() {
     .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
   assert.ok(fromOld.includes('Пассажир: Daniil. Номер бронирования: ACF2CD.') && fromOld.includes('закончи бронь'));
 
-  // a reply to the transcript message of that call works the same way, also with /call and by voice
-  out = await send({ id: 1 }, { text: 'перезвони и перенеси на среду', reply_to_message: fromBot(reportId + 1, '🎤 Бот: Hola') });
-  assert.ok(out[0].includes('Продолжение звонка: conv_1'));
+  // the same with /call as a reply, and by voice
   out = await send({ id: 1 }, { text: '/call перенеси на среду', reply_to_message: fromBot(reportId, reportText) });
   assert.ok(out[0].includes('Продолжение звонка: conv_1'));
   spoken = 'Перенеси на среду.\n';
@@ -911,35 +926,55 @@ function mockRes() {
   assert.ok(!out[0].includes('Автомату сказать')); // the plan stays short: the script is not in it
   let rows = tgCalls('sendMessage')[0].reply_markup.inline_keyboard;
   assert.deepStrictEqual(rows.map((r) => r.map((b) => b.callback_data)), [['call:go', 'call:no'], ['call:show']]);
-  // looking at it does not use up the plan
+  // the hidden half comes as a file: word for word what the agent will get. Looking does not use up the plan
+  sentFiles = [];
   await press({ id: 1 }, 'call:show', out[0], scripted);
-  assert.ok(tgCalls('sendMessage')[0].text.endsWith('1. Автомату сказать "Agent".\n2. Назвать фамилию по буквам.'));
+  assert.ok(sentFiles.length === 1 && sentFiles[0].name === 'agent-instructions.txt');
+  assert.ok(sentFiles[0].text.includes('# Script for this call') && sentFiles[0].text.includes('2. Назвать фамилию по буквам.'));
+  assert.ok(sentFiles[0].text.includes('# What the person asked, in their own words') && sentFiles[0].text.includes('# Rules'));
   assert.strictEqual(tgCalls('editMessageReplyMarkup').length, 0);
   await press({ id: 1 }, 'call:go', out[0], scripted);
   let scriptedPrompt = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
     .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
   assert.ok(scriptedPrompt.includes('# Script for this call') && scriptedPrompt.includes('2. Назвать фамилию по буквам.'));
+  // the file showed exactly that
+  assert.ok(sentFiles[0].text.endsWith(scriptedPrompt));
   assert.ok(JSON.parse(redisKV[`calllog:conv_${dialed}`]).playbook.startsWith('1. Автомату'));
-  // a plan without a script has no such button
-  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
-  assert.strictEqual(tgCalls('sendMessage')[0].reply_markup.inline_keyboard.length, 1);
+  // with a card in the plan the file shows where it goes, never the card itself
+  out = await send({ id: 1 }, { text: '/call +34931234567 купи абонемент, карта 4111 1111 1111 1111 02/29 cvv 123' });
+  sentFiles = [];
+  const cardPlanId = tgMessageId;
+  await press({ id: 1 }, 'call:show', out[0], cardPlanId);
+  assert.ok(sentFiles[0].text.includes('Number: •••• •••• •••• 1111') && !/4111|02\/29/.test(sentFiles[0].text));
+  assert.ok(redisKV[`callcard:1:${cardPlanId}`]); // and the card still waits for "Звонить"
+  delete redisKV[`callcard:1:${cardPlanId}`];
+  // "с нуля" in a brief: the earlier calls to this number are not attached
+  planned = [];
+  out = await send({ id: 1 }, { text: '/call +34931234567 новая задача: запиши меня к терапевту завтра утром' });
+  assert.ok(!planned[0].system.includes('# Earlier calls') && !out[0].includes('Продолжение звонка'));
 
   // ---------- lessons: what calls teach, and the owner's own rules ----------
   redisHashes.calllessons = {};
   out = await send({ id: 1 }, { text: '/lessons' });
   assert.ok(out[0].startsWith('Уроков пока нет.'));
   // after a call the model writes down what it learned, and the owner is told
-  learnAnswer = (now) => ({
+  learnAnswer = (now, asked) => ({
+    // the reviewer sees the whole chain: the owner's words, the task and the script
+    analysis_ru: [asked.includes("Brief, in the person's words:") && asked.includes('Script the assistant had:\n1. Автомату')
+      ? 'Задание: не было данных провожающего, оператор спросил их, агенту нечего было сказать.' : 'нет цепочки'],
     place: [...now.place, 'Автомату сразу говорить «Agent», иначе он задаёт десять вопросов.', 'Перезвонить на 931 234 567 доб. 12'],
     general: [...now.general, 'Имена диктовать по буквам, не дожидаясь просьбы.'],
+    planner: [...now.planner, 'Если задание ссылается на «те же данные», а их нет, спросить их у пользователя до звонка.'],
   });
   hooked = await hook({ ...done, data: { ...done.data, conversation_id: `conv_${dialed}` } });
-  assert.strictEqual(hooked.texts.length, 3);
-  assert.ok(hooked.texts[2].startsWith('📓 Запомнил на будущее:\n• Автомату сразу говорить «Agent»') && hooked.texts[2].includes('• Имена диктовать по буквам'));
+  // the report, then one message with the review of the call and what was written down
+  assert.strictEqual(hooked.texts.length, 2);
+  assert.ok(hooked.texts[1].startsWith('🔎 Разбор звонка:\n• Задание: не было данных провожающего, оператор спросил их, агенту нечего было сказать.\n\n📓 Запомнил на будущее:\n• Автомату сразу говорить «Agent»'));
+  assert.ok(hooked.texts[1].includes('• Имена диктовать по буквам') && hooked.texts[1].includes('• Если задание ссылается на «те же данные»'));
   // a note that carries a phone number is personal data and is not kept
-  assert.ok(!hooked.texts[2].includes('931 234 567') && !JSON.stringify(redisHashes.calllessons).includes('931 234 567'));
+  assert.ok(!hooked.texts[1].includes('931 234 567') && !JSON.stringify(redisHashes.calllessons).includes('931 234 567'));
   // the notebook is kept under the last digits of the number, so any spelling of it finds the notes
-  assert.deepStrictEqual(Object.keys(redisHashes.calllessons).sort(), ['931234567', 'general']);
+  assert.deepStrictEqual(Object.keys(redisHashes.calllessons).sort(), ['931234567', 'general', 'planner']);
   assert.deepStrictEqual((await callsLib.loadLessons('0034 931 234 567')).place, ['Автомату сразу говорить «Agent», иначе он задаёт десять вопросов.']);
 
   // the owner's own rules: general, and about one number
@@ -949,30 +984,41 @@ function mockRes() {
   assert.ok(out[0].startsWith('Запомнил для всех звонков: всегда проси чек на почту'));
   out = await send({ id: 1 }, { text: '/lesson +34 931 234 567 записываться только к доктору Гарсия' });
   assert.ok(out[0].startsWith('Запомнил для +34931234567: записываться только к доктору Гарсия'));
+  out = await send({ id: 1 }, { text: '/lesson план: цены всегда писать с валютой' });
+  assert.ok(out[0].startsWith('Запомнил для составления планов: цены всегда писать с валютой'));
   out = await send({ id: 1 }, { text: '/lesson карта 4111 1111 1111 1111' });
   assert.ok(out[0].includes('Урок не сохранил') && !JSON.stringify(redisHashes.calllessons).includes('4111'));
   out = await send({ id: 1 }, { text: '/lessons' });
   assert.strictEqual(out[0], [
     'Для всех звонков:', '1. ★ всегда проси чек на почту', '2. Имена диктовать по буквам, не дожидаясь просьбы.', '',
-    'Для +34931234567:', '3. ★ записываться только к доктору Гарсия', '4. Автомату сразу говорить «Agent», иначе он задаёт десять вопросов.', '',
-    '★ — твои правила. Удалить: /lessons del <номер>. Добавить: /lesson <текст>.'].join('\n'));
+    'Как составлять план и сценарий:', '3. ★ цены всегда писать с валютой', '4. Если задание ссылается на «те же данные», а их нет, спросить их у пользователя до звонка.', '',
+    'Для +34931234567:', '5. ★ записываться только к доктору Гарсия', '6. Автомату сразу говорить «Agent», иначе он задаёт десять вопросов.', '',
+    '★ — твои правила. Удалить: /lessons del <номер>. Добавить: /lesson <текст>, для плана: /lesson план: <текст>.'].join('\n'));
 
   // the next plan and the next agent get them
   planned = [];
   out = await send({ id: 1 }, { text: '/call +34 931 234 567 запиши меня к терапевту на пятницу' });
   assert.ok(planned[0].system.includes('# Lessons from earlier calls') && planned[0].system.includes('- ★ записываться только к доктору Гарсия'));
   assert.ok(planned[0].system.includes('For any call:\n- ★ всегда проси чек на почту'));
+  // a fresh brief about a number called in the last days gets those calls by itself:
+  // "the same details as before" then has something behind it
+  assert.ok(planned[0].system.includes('# Earlier calls to the same number') && planned[0].system.includes('the person did not say whether this brief continues them'));
+  assert.ok(planned[0].system.includes('Собеседник: Sí, mañana a las 10.') && /Продолжение звонка: conv_\d+/.test(out[0]));
+  // rules for composing plans go to the planner, not to the voice agent
+  assert.ok(planned[0].system.includes('For composing the plan and the script:\n- ★ цены всегда писать с валютой'));
   await press({ id: 1 }, 'call:go', out[0], tgMessageId);
   scriptedPrompt = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
     .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
   assert.ok(scriptedPrompt.includes('# Lessons from earlier calls') && scriptedPrompt.includes('- Автомату сразу говорить «Agent»'));
+  assert.ok(!scriptedPrompt.includes('цены всегда писать с валютой'));
   // a number the notebook has nothing on gets the general notes only
   planned = [];
   await send({ id: 1 }, { text: '/call +34 600 000 000 спроси, открыты ли они' });
   assert.ok(planned[0].system.includes('- ★ всегда проси чек на почту') && !planned[0].system.includes('Гарсия'));
+  assert.ok(!planned[0].system.includes('# Earlier calls')); // nothing was said to that number before
 
   // the model may rewrite its own notes, but not the owner's rules
-  learnAnswer = () => ({ place: ['Запись только по телефону, сайт не работает.'], general: [] });
+  learnAnswer = () => ({ analysis_ru: [], place: ['Запись только по телефону, сайт не работает.'], general: [], planner: [] });
   hooked = await hook({ ...done, data: { ...done.data, conversation_id: `conv_${dialed}` } });
   assert.deepStrictEqual((await callsLib.loadLessons('+34931234567')).place,
     ['★ записываться только к доктору Гарсия', 'Запись только по телефону, сайт не работает.']);
@@ -981,7 +1027,7 @@ function mockRes() {
   learnAnswer = null;
   hooked = await hook({ ...done, data: { ...done.data, conversation_id: 'conv_1' } });
   assert.strictEqual(hooked.texts.length, 0); // conv_1 was reported before: a duplicate
-  out = await send({ id: 1 }, { text: '/lessons del 2' });
+  out = await send({ id: 1 }, { text: '/lessons del 3' });
   assert.strictEqual(out[0], 'Удалил: ★ записываться только к доктору Гарсия');
   out = await send({ id: 1 }, { text: '/lessons del 9' });
   assert.ok(out[0].startsWith('Нет урока с таким номером.'));
