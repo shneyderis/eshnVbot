@@ -129,7 +129,7 @@ global.fetch = async (url, opts = {}) => {
     if (edit.reply_markup && edit.reply_markup.inline_keyboard.length) unlocked.delete(edit.message_id);
     return json({ ok: true, result: {} });
   }
-  if (url.includes('/answerCallbackQuery')) return json({ ok: true, result: {} });
+  if (url.includes('/answerCallbackQuery') || url.includes('/deleteMessage')) return json({ ok: true, result: {} });
   if (url.includes('/editMessageReplyMarkup')) {
     // like Telegram: removing buttons that are already gone is an error
     const id = JSON.parse(opts.body).message_id;
@@ -336,7 +336,7 @@ function mockRes() {
   assert.ok(!menus.find((m) => !m.scope).commands.some((c) => c.command === 'call'));
   const adminMenu = menus.find((m) => m.scope);
   assert.deepStrictEqual(adminMenu.scope, { type: 'chat', chat_id: 1 });
-  assert.deepStrictEqual(adminMenu.commands.slice(0, 4).map((c) => c.command), ['call', 'profile', 'contacts', 'forget']);
+  assert.deepStrictEqual(adminMenu.commands.slice(0, 5).map((c) => c.command), ['call', 'profile', 'card', 'contacts', 'forget']);
   out = await send(stranger, { text: '/start' });
   assert.ok(out[0].includes('/join') && !out[0].includes('/ban'));
   menus = calls.filter((c) => c.url.includes('/setMyCommands')).map((c) => JSON.parse(c.opts.body));
@@ -655,6 +655,38 @@ function mockRes() {
   out = await send({ id: 1 }, { text: '/call +34931234567 купи абонемент без карты по телефону' });
   assert.ok(!out[0].includes('Карта: ••••'));
   for (const k of ['CALL_CARD_NUMBER', 'CALL_CARD_EXPIRY', 'CALL_CARD_CVV', 'CALL_CARD_NAME', 'CALL_CARD_BILLING']) delete process.env[k];
+
+  // /card: the card is set from the chat, kept encrypted, and its message is deleted
+  out = await send({ id: 42 }, { text: '/card 4111 1111 1111 1111 02/29 123 IVAN IVANOV' });
+  assert.deepStrictEqual(out, ['Только для админа.']);
+  out = await send({ id: 1 }, { text: '/card' });
+  assert.ok(out[0].startsWith('Сохранённой карты нет.'));
+  out = await send({ id: 1 }, { text: '/card 4111 1111 1111 1111 02/29 123 IVAN IVANOV\nbilling: Carrer 1, Barcelona' });
+  assert.ok(out[0].startsWith('Карта •••• 1111 сохранена (IVAN IVANOV). Сообщение с картой удалил из чата.'));
+  assert.strictEqual(tgCalls('deleteMessage').length, 1);
+  assert.ok(redisKV.callcardsaved.startsWith('v1:') && !/4111|IVAN/.test(redisKV.callcardsaved));
+  assert.ok(!calls.some((c) => c.url.includes('api.telegram.org') && String(c.opts.body).includes('4111')));
+  assert.ok(!calls.some((c) => c.url.includes('openai.com')));
+  assert.deepStrictEqual(await callsLib.savedCard(),
+    { number: '4111111111111111', expiry: '02/29', cvv: '123', name: 'IVAN IVANOV', billing: 'Carrer 1, Barcelona', saved: true });
+  out = await send({ id: 1 }, { text: '/card' });
+  assert.ok(out[0].startsWith('Сохранённая карта: •••• 1111, IVAN IVANOV. Срок есть, код есть, billing-адрес есть.') && !out[0].includes('4111 1111'));
+  // it is used like any saved card
+  out = await send({ id: 1 }, { text: '/call +34931234567 купи сыну абонемент' });
+  assert.ok(out[0].includes('Карта: •••• 1111, сохранённая'));
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
+  assert.ok(String(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body).includes('Number: 4111 1111 1111 1111\\nExpires (month/year): 02/29\\nSecurity code: 123\\nName on card: IVAN IVANOV\\nBilling address: Carrer 1, Barcelona'));
+  // another key (the bot token changed): the stored value is useless, as if nothing were saved
+  const realToken = process.env.TELEGRAM_BOT_TOKEN;
+  process.env.TELEGRAM_BOT_TOKEN = 'other';
+  assert.strictEqual(await callsLib.savedCard(), null);
+  process.env.TELEGRAM_BOT_TOKEN = realToken;
+  // not a card: nothing is saved, the message still goes away
+  out = await send({ id: 1 }, { text: '/card моя виза' });
+  assert.ok(out[0].startsWith('Не распознал номер карты, ничего не сохранил.') && tgCalls('deleteMessage').length === 1);
+  assert.strictEqual((await callsLib.savedCard()).number, '4111111111111111');
+  out = await send({ id: 1 }, { text: '/card clear' });
+  assert.ok(out[0] === 'Карта стёрта.' && !redisKV.callcardsaved);
   await send({ id: 1 }, { text: '/profile clear' });
   assert.ok(!redisKV.callprofile);
 

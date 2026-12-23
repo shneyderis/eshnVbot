@@ -176,6 +176,7 @@ const ADMIN_HELP = [
   '  С номером: /call +34931234567 запиши меня к терапевту на следующую неделю, утром',
   '  По названию: /call позвони в ресторан Disfrutar в Барселоне, стол на двоих в пятницу в 21:00',
   '/profile — мои данные для звонков (имена, телефоны, адреса), чтобы не писать их каждый раз',
+  '/card — карта для оплаты в звонках: сохранить, сменить, стереть',
   '/contacts — номера, которые бот запомнил',
   '/forget <название> — забыть номер',
 ].join('\n');
@@ -190,6 +191,7 @@ const COMMANDS = [
 const ADMIN_COMMANDS = [
   { command: 'call', description: 'Позвонить за меня: /call номер или название и задание' },
   { command: 'profile', description: 'Мои данные для звонков, чтобы не писать их каждый раз' },
+  { command: 'card', description: 'Карта для оплаты в звонках: сохранить, сменить, стереть' },
   { command: 'contacts', description: 'Номера, которые бот запомнил' },
   { command: 'forget', description: 'Забыть номер: /forget название' },
   { command: 'users', description: 'Кто добавлен через /join' },
@@ -306,7 +308,7 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   let brief = redacted.text;
   if (card && !brief.includes(calls.CARD_HIDDEN)) brief += `\nКарта для оплаты: ${calls.CARD_HIDDEN}`;
   // What the owner saved once: details (/profile) and a card (Vercel environment).
-  const saved = card ? null : calls.savedCard();
+  const saved = card ? null : await calls.savedCard();
   const known = { profile: await calls.loadProfile(), hasSavedCard: Boolean(saved) };
   await tg('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
   const [review, planned] = await Promise.all([
@@ -520,7 +522,7 @@ async function redial(conversationId, chatId, message, answer, finish) {
   }
   const plan = { ...log, previous: log.previous || '' };
   if (plan.cardLast4) {
-    plan.card = plan.cardSaved ? calls.savedCard() : await calls.takeCard(chatId, conversationId);
+    plan.card = plan.cardSaved ? await calls.savedCard() : await calls.takeCard(chatId, conversationId);
     if (!plan.card || plan.card.number.slice(-4) !== plan.cardLast4) {
       await answer('Нет данных карты.');
       await finish(CARD_GONE);
@@ -599,7 +601,7 @@ async function handleCallback(query) {
     // From the store; without it, from the owner's own message that this plan answers.
     const replied = message.reply_to_message && message.reply_to_message.text;
     plan.card = plan.cardSaved
-      ? calls.savedCard()
+      ? await calls.savedCard()
       : (await calls.takeCard(chatId, message.message_id)) || calls.redactCards(replied).card;
     if (!plan.card || plan.card.number.slice(-4) !== plan.cardLast4) {
       await answer('Нет данных карты.');
@@ -627,7 +629,7 @@ const PROFILE_USAGE = [
   'Домашний адрес (он же billing): …',
   '',
   '/profile + текст — дописать, /profile clear — стереть.',
-  'Карту сюда не пиши: она хранится в настройках Vercel (CALL_CARD_NUMBER и др.).',
+  'Карту сюда не пиши: для неё есть команда /card.',
 ].join('\n');
 
 // "/profile": details the owner saves once so that briefs can be short.
@@ -638,7 +640,7 @@ async function handleProfile(msg, arg) {
     return;
   }
   const text = arg.trim();
-  const card = calls.savedCard();
+  const card = await calls.savedCard();
   const cardLine = card ? `\n\nСохранённая карта: •••• ${card.number.slice(-4)}.` : '\n\nСохранённой карты нет.';
   if (!text) {
     const profile = await calls.loadProfile();
@@ -651,7 +653,8 @@ async function handleProfile(msg, arg) {
     return;
   }
   if (calls.redactCards(text).found) {
-    await sendText(chatId, 'Похоже, в тексте номер карты. В профиль карту не сохраняю: добавь её в настройках Vercel. Профиль не изменён.');
+    await tg('deleteMessage', { chat_id: chatId, message_id: msg.message_id }).catch(() => {});
+    await sendText(chatId, 'Похоже, в тексте номер карты. В профиль карту не сохраняю: для неё есть команда /card. Профиль не изменён, сообщение удалил.');
     return;
   }
   const add = /^\+\s*/.test(text);
@@ -662,6 +665,57 @@ async function handleProfile(msg, arg) {
   }
   await calls.saveProfile(next);
   await sendText(chatId, `Профиль сохранён (${next.length} знаков). Теперь эти данные можно не писать в заданиях.`);
+}
+
+const CARD_USAGE = [
+  'Сохранить или сменить карту: одним сообщением',
+  '',
+  '/card <номер> <срок MM/YY> <CVV> <имя как на карте>',
+  'billing-адрес второй строкой, если нужен',
+  '',
+  'Сообщение с картой я сразу удалю из чата. Храню её зашифрованной. Стереть: /card clear',
+].join('\n');
+
+// "/card": the payment card for calls, changed from the chat instead of from the Vercel settings.
+async function handleCard(msg, arg) {
+  const chatId = msg.chat.id;
+  const text = arg.trim();
+  if (!text) {
+    const card = await calls.savedCard();
+    const about = card
+      ? `Сохранённая карта: •••• ${card.number.slice(-4)}${card.name ? `, ${card.name}` : ''}. Срок ${card.expiry ? 'есть' : 'не указан'}, код ${card.cvv ? 'есть' : 'не указан'}, billing-адрес ${card.billing ? 'есть' : 'не указан'}.`
+      : 'Сохранённой карты нет.';
+    await sendText(chatId, `${about}\n\n${CARD_USAGE}`);
+    return;
+  }
+  if (!store.isConfigured()) {
+    await sendText(chatId, 'Хранилище не настроено.');
+    return;
+  }
+  if (/^(clear|очисти|очистить|стереть|удали)$/i.test(text)) {
+    await calls.clearSavedCard();
+    await sendText(chatId, 'Карта стёрта.');
+    return;
+  }
+  // The card must not stay in the chat, whatever happens next.
+  const removed = await tg('deleteMessage', { chat_id: chatId, message_id: msg.message_id }).then(() => true, () => false);
+  const tail = removed ? 'Сообщение с картой удалил из чата.' : 'Удалить сообщение с картой не смог: удали его сам.';
+  if (msg.chat.type && msg.chat.type !== 'private') {
+    await sendText(chatId, `Карту принимаю только в личном чате со мной. Ничего не сохранил. ${tail}`);
+    return;
+  }
+  const card = calls.parseCard(text);
+  if (!card) {
+    await sendText(chatId, `Не распознал номер карты, ничего не сохранил. ${tail}\n\n${CARD_USAGE}`);
+    return;
+  }
+  await calls.storeSavedCard(card);
+  const missing = [card.expiry ? '' : 'срока', card.cvv ? '' : 'кода', card.name ? '' : 'имени на карте'].filter(Boolean);
+  await sendText(chatId, [
+    `Карта •••• ${card.number.slice(-4)} сохранена${card.name ? ` (${card.name})` : ''}. ${tail}`,
+    missing.length ? `Не нашёл: ${missing.join(', ')}. Если спросят по телефону, бот скажет, что уточнит.` : '',
+    'Теперь её не нужно писать в заданиях: бот возьмёт её сам, когда звонок про покупку или оплату.',
+  ].filter(Boolean).join('\n'));
 }
 
 // "/contacts" and "/forget <name>": the numbers /call has remembered.
@@ -838,7 +892,7 @@ async function handleMessage(msg) {
     await handleAdmin(msg, command, arg);
     return;
   }
-  if (['call', 'contacts', 'forget', 'profile'].includes(command)) {
+  if (['call', 'contacts', 'forget', 'profile', 'card'].includes(command)) {
     // Admin only: calls cost money and go out from the owner's phone number.
     if (!isAdmin(userId)) {
       await sendText(chatId, 'Только для админа.');
@@ -846,6 +900,7 @@ async function handleMessage(msg) {
     }
     if (command === 'call') await handleCall(msg, arg);
     else if (command === 'profile') await handleProfile(msg, arg);
+    else if (command === 'card') await handleCard(msg, arg);
     else await handleContacts(msg, command, arg);
     return;
   }
