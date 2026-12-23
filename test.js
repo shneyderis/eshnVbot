@@ -625,6 +625,12 @@ function mockRes() {
   assert.deepStrictEqual(cardKeys(), [`callcard:1:${paidCall}`]); // only the card of the call still under way
   planned.length = 3;
 
+  // a handover to the owner is visible in the transcript, though nothing was said
+  assert.strictEqual(callsLib.formatTranscript([
+    { role: 'user', message: 'Amtrak, this is Kim.' },
+    { role: 'agent', message: 'One moment please, I am putting Eugene on the line.', tool_calls: [{ tool_name: 'transfer_to_number' }] },
+  ]), 'Собеседник: Amtrak, this is Kim.\nБот: One moment please, I am putting Eugene on the line.\n[бот переводит звонок на владельца]');
+  assert.ok(callsLib.agentPrompt({ task: 'T' }).includes('transfer_to_number'));
   // a card number said on the call is cut from the transcript; phone numbers stay
   assert.strictEqual(callsLib.formatTranscript([
     { role: 'agent', message: 'The number is four one one one, one one one one, one one one one, one one one one.' },
