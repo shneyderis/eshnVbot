@@ -177,6 +177,7 @@ const ADMIN_HELP = [
   '  По названию: /call позвони в ресторан Disfrutar в Барселоне, стол на двоих в пятницу в 21:00',
   '/profile — мои данные для звонков (имена, телефоны, адреса), чтобы не писать их каждый раз',
   '/card — карта для оплаты в звонках: сохранить, сменить, стереть',
+  '/lessons — чему бот научился на звонках; /lesson <текст> — добавить своё правило; /lessons del <номер> — удалить',
   '/contacts — номера, которые бот запомнил',
   '/forget <название> — забыть номер',
 ].join('\n');
@@ -192,6 +193,7 @@ const ADMIN_COMMANDS = [
   { command: 'call', description: 'Позвонить за меня: /call номер или название и задание' },
   { command: 'profile', description: 'Мои данные для звонков, чтобы не писать их каждый раз' },
   { command: 'card', description: 'Карта для оплаты в звонках: сохранить, сменить, стереть' },
+  { command: 'lessons', description: 'Чему бот научился на звонках; /lesson текст — добавить своё правило' },
   { command: 'contacts', description: 'Номера, которые бот запомнил' },
   { command: 'forget', description: 'Забыть номер: /forget название' },
   { command: 'users', description: 'Кто добавлен через /join' },
@@ -309,7 +311,9 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
   if (card && !brief.includes(calls.CARD_HIDDEN)) brief += `\nКарта для оплаты: ${calls.CARD_HIDDEN}`;
   // What the owner saved once: details (/profile) and a card (Vercel environment).
   const saved = card ? null : await calls.savedCard();
-  const known = { profile: await calls.loadProfile(), hasSavedCard: Boolean(saved) };
+  // What earlier calls taught: about this number, if the brief or the earlier call names it, and in general.
+  const lessons = await calls.loadLessons((previous && previous.number) || calls.numberIn(brief));
+  const known = { profile: await calls.loadProfile(), hasSavedCard: Boolean(saved), lessons };
   await tg('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
   const [review, planned] = await Promise.all([
     // A failed check must not stop a call: the plan is still shown and confirmed by hand.
@@ -372,11 +376,13 @@ async function proposeCall(msg, rawBrief, previous, options = {}) {
     text: calls.planSummary(plan).slice(0, 4000),
     reply_parameters: reply,
     link_preview_options: { is_disabled: true },
-    reply_markup: { inline_keyboard: [[
-      { text: '✅ Звонить', callback_data: 'call:go' },
-      { text: '❌ Отмена', callback_data: 'call:no' },
-    ]] },
+    reply_markup: { inline_keyboard: [
+      [{ text: '✅ Звонить', callback_data: 'call:go' }, { text: '❌ Отмена', callback_data: 'call:no' }],
+      // the hidden half of the plan: the script the voice agent will follow
+      ...(plan.playbook ? [[{ text: '🔍 Сценарий для агента', callback_data: 'call:show' }]] : []),
+    ] },
   });
+  await calls.savePlaybook(chatId, shown && shown.message_id, plan.playbook);
   // A saved card stays where it is; a card from the brief waits in the store for the tap.
   if (useCard && !card.saved) await calls.saveCard(chatId, shown && shown.message_id, card);
   await calls.saveBrief(chatId, shown && shown.message_id, brief);
@@ -532,11 +538,12 @@ async function redial(conversationId, chatId, message, answer, finish) {
   await answer('Звоню…');
   plan.earlier = await calls.loadCallChain(plan.previous);
   plan.profile = await calls.loadProfile();
+  plan.lessons = await calls.loadLessons(plan.number);
   await dial(plan, chatId, message, finish, `call:re:${conversationId}`);
 }
 
 async function handleCallback(query) {
-  const m = /^call:(go|no|asis|re)(?::([\w-]{1,48}))?$/.exec(query.data || '');
+  const m = /^call:(go|no|asis|re|show)(?::([\w-]{1,48}))?$/.exec(query.data || '');
   const message = query.message;
   const answer = (text) => tg('answerCallbackQuery', { callback_query_id: query.id, text }).catch(() => {});
   if (!m || !message || !message.chat) return answer();
@@ -552,6 +559,16 @@ async function handleCallback(query) {
     link_preview_options: { is_disabled: true },
     reply_markup: markup,
   }).catch(() => {});
+
+  if (m[1] === 'show') {
+    // Looking is not acting: the plan keeps its buttons.
+    const playbook = await calls.loadPlaybook(chatId, message.message_id);
+    await answer(playbook ? '' : 'Сценарий не сохранился.');
+    if (playbook) {
+      await sendLong(chatId, `🔍 Сценарий для агента (скрытая часть плана). Он также получит твои слова дословно, профиль, уроки и общие правила.\n\n${playbook}`, message.message_id);
+    }
+    return;
+  }
 
   // Taking the buttons away is the lock: Telegram refuses to remove them twice,
   // so a second tap on the same plan stops here and cannot dial again.
@@ -618,6 +635,8 @@ async function handleCallback(query) {
     || (asked && asked.text && !(asked.from && asked.from.is_bot) ? calls.redactCards(asked.text).text : '');
   plan.earlier = await calls.loadCallChain(plan.previous);
   plan.profile = await calls.loadProfile();
+  plan.playbook = await calls.loadPlaybook(chatId, message.message_id);
+  plan.lessons = await calls.loadLessons(plan.number);
   await dial(plan, chatId, message, finish, 'call:go');
 }
 
@@ -716,6 +735,59 @@ async function handleCard(msg, arg) {
     missing.length ? `Не нашёл: ${missing.join(', ')}. Если спросят по телефону, бот скажет, что уточнит.` : '',
     'Теперь её не нужно писать в заданиях: бот возьмёт её сам, когда звонок про покупку или оплату.',
   ].filter(Boolean).join('\n'));
+}
+
+// "/lessons" shows what calls have taught, "/lesson <text>" adds the owner's own rule
+// (about one number if the text starts with it), "/lessons del <n>" and "/lessons clear" remove.
+async function handleLessons(msg, command, arg) {
+  const chatId = msg.chat.id;
+  if (!store.isConfigured()) {
+    await sendText(chatId, 'Хранилище не настроено.');
+    return;
+  }
+  const text = arg.trim();
+  const del = /^(?:del|delete|удали|удалить)\s+(\d+)$/i.exec(text);
+  if (del) {
+    const gone = await calls.dropLesson(Number(del[1]));
+    await sendText(chatId, gone ? `Удалил: ${gone}` : 'Нет урока с таким номером. Список: /lessons');
+    return;
+  }
+  if (/^(clear|очисти|очистить|стереть)$/i.test(text)) {
+    await calls.clearLessons();
+    await sendText(chatId, 'Все уроки стёрты.');
+    return;
+  }
+  if (text) {
+    if (calls.redactCards(text).found) {
+      await tg('deleteMessage', { chat_id: chatId, message_id: msg.message_id }).catch(() => {});
+      await sendText(chatId, 'Похоже, в тексте номер карты. Урок не сохранил, сообщение удалил.');
+      return;
+    }
+    // "/lesson +1 800 872 7245 сразу говорить Agent": a rule about that number only
+    const number = calls.leadingNumber(text);
+    const rule = number ? text.replace(/^\s*(?:\+|00)[\d\s().\-]{6,24}\d\s*/, '') : text;
+    if (!rule) {
+      await sendText(chatId, 'После номера напиши само правило.');
+      return;
+    }
+    await calls.addLesson(rule, number);
+    await sendText(chatId, `Запомнил${number ? ` для ${number}` : ' для всех звонков'}: ${rule}\nЭто твоё правило (★): бот его не меняет и не удаляет сам.`);
+    return;
+  }
+  const lists = await calls.allLessons();
+  if (!lists.length) {
+    await sendText(chatId, 'Уроков пока нет. Бот записывает их после каждого состоявшегося звонка.\nСвоё правило: /lesson <текст>, для одного номера: /lesson +номер <текст>.');
+    return;
+  }
+  let n = 0;
+  const lines = [];
+  for (const list of lists) {
+    lines.push(list.field === 'general' ? 'Для всех звонков:' : `Для ${list.number || list.field}:`);
+    for (const note of list.notes) lines.push(`${++n}. ${note}`);
+    lines.push('');
+  }
+  lines.push('★ — твои правила. Удалить: /lessons del <номер>. Добавить: /lesson <текст>.');
+  await sendLong(chatId, lines.join('\n'));
 }
 
 // "/contacts" and "/forget <name>": the numbers /call has remembered.
@@ -892,7 +964,7 @@ async function handleMessage(msg) {
     await handleAdmin(msg, command, arg);
     return;
   }
-  if (['call', 'contacts', 'forget', 'profile', 'card'].includes(command)) {
+  if (['call', 'contacts', 'forget', 'profile', 'card', 'lessons', 'lesson'].includes(command)) {
     // Admin only: calls cost money and go out from the owner's phone number.
     if (!isAdmin(userId)) {
       await sendText(chatId, 'Только для админа.');
@@ -901,6 +973,7 @@ async function handleMessage(msg) {
     if (command === 'call') await handleCall(msg, arg);
     else if (command === 'profile') await handleProfile(msg, arg);
     else if (command === 'card') await handleCard(msg, arg);
+    else if (command === 'lessons' || command === 'lesson') await handleLessons(msg, command, arg);
     else await handleContacts(msg, command, arg);
     return;
   }

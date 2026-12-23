@@ -85,7 +85,9 @@ let spoken = 'Привет, это тест.\n'; // what the mocked speech recog
 let redisDown = false;
 const unlocked = new Set(); // plan messages whose buttons were already removed
 // in-memory fake of the two Redis structures the bot uses
-const redisHashes = { users: {}, contacts: {} };
+const redisHashes = { users: {}, contacts: {}, calllessons: {} };
+let learnAnswer = null; // what the mocked model writes into the notebook after a call; null: nothing new
+let claudeAsked = []; // requests to the Anthropic API
 const redisBanned = new Set();
 const redisKV = {}; // plain keys used by /call
 let tgMessageId = 1000; // ids of the messages the mocked Telegram "sends"
@@ -113,7 +115,7 @@ function fakeRedis([cmd, key, ...args]) {
   }
 }
 global.fetch = async (url, opts = {}) => {
-  calls.push({ url: String(url), opts });
+  if (!opts.internal) calls.push({ url: String(url), opts });
   const json = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) });
   if (url === 'https://redis.example') {
     if (redisDown) throw new TypeError('fetch failed'); // e.g. the database was archived
@@ -146,6 +148,18 @@ global.fetch = async (url, opts = {}) => {
       { type: 'message', content: [{ type: 'output_text', text: 'Here it is:\n{"name":"Disfrutar","phone":"+34 933 48 68 96","address":"C/ de Villarroel 163, Barcelona","source_url":"https://example.com/disfrutar"}' }] },
     ] });
   }
+  if (url === 'https://api.anthropic.com/v1/messages') {
+    const body = JSON.parse(opts.body);
+    assert.ok(opts.headers['x-api-key'] === 'AK' && opts.headers['anthropic-version'] === '2023-06-01');
+    claudeAsked.push(body);
+    if (body.model === 'broken') return { ok: false, status: 404, text: async () => 'not_found_error', json: async () => ({}) };
+    // the same answers as the OpenAI mock, wrapped the Anthropic way and with chatter around the JSON
+    const viaOpenAI = await global.fetch('https://api.openai.com/v1/chat/completions', { internal: true, body: JSON.stringify({
+      model: 'gpt-5.6-sol', reasoning_effort: 'low', response_format: { type: 'json_object' },
+      messages: [{ role: 'system', content: body.system.replace(/\nReply with the JSON object only.*$/, '') }, body.messages[0]] }) });
+    const text = (await viaOpenAI.json()).choices[0].message.content;
+    return json({ content: [{ type: 'thinking', thinking: '...' }, { type: 'text', text: `Here it is:\n${text}\nDone.` }] });
+  }
   if (url.includes('elevenlabs.io')) {
     assert.strictEqual(opts.headers['xi-api-key'], 'EL');
     if (dialFails) return json({ success: false, message: 'dial failed with 403 Forbidden (SIP 403)', conversation_id: null });
@@ -161,7 +175,7 @@ global.fetch = async (url, opts = {}) => {
       assert.ok(img.image_url.url.startsWith('data:image/jpeg;base64,'));
       return json({ choices: [{ message: { content: img.image_url.url.endsWith('AQID') ? 'Текст с картинки' : 'NO_TEXT' } }] });
     }
-    const thinking = /^(You check a brief|You prepare a phone call|Report on a phone call)/.test(body.messages[0].content);
+    const thinking = /^(You check a brief|You prepare a phone call|Report on a phone call|You keep the notebook)/.test(body.messages[0].content);
     if (thinking && body.model === 'gpt-5.6-sol') {
       // the thinking part of a call runs on the strong model, without a temperature
       assert.ok(!('temperature' in body) && body.reasoning_effort === 'low');
@@ -174,6 +188,12 @@ global.fetch = async (url, opts = {}) => {
       return json({ choices: [{ message: { content: 'Итог: цель достигнута.\n- Запись на завтра, 10:00' } }] });
     }
     assert.deepStrictEqual(body.response_format, { type: 'json_object' });
+    if (body.messages[0].content.startsWith('You keep the notebook')) {
+      const notes = (title) => (new RegExp(`Notes so far, "${title}":\\n([\\s\\S]*?)(?:\\n\\n|$)`).exec(body.messages[1].content)[1]
+        .split('\n').filter((l) => l.startsWith('- ')).map((l) => l.slice(2)));
+      const now = { place: notes('place'), general: notes('general') };
+      return json({ choices: [{ message: { content: JSON.stringify(learnAnswer ? learnAnswer(now, body.messages[1].content) : now) } }] });
+    }
     if (body.messages[0].content.startsWith('You check a brief')) {
       const user = body.messages[1].content;
       // a ticket without a date is the gap the reviewer must catch
@@ -196,6 +216,7 @@ global.fetch = async (url, opts = {}) => {
         card_allowed: !body.messages[1].content.includes('без карты'),
         // a saved card is used for a purchase, when the planner is told there is one
         use_saved_card: body.messages[0].content.includes('# Saved payment card') && body.messages[1].content.includes('купи'),
+        playbook_ru: body.messages[1].content.includes('сценарий') ? '1. Автомату сказать "Agent".\n2. Назвать фамилию по буквам.' : '',
         limits_ru: body.messages[1].content.includes('рамки') ? ['время: с 9 до 12 (по умолчанию)', 'если ничего нет: вернуться с вариантами'] : [],
       }) } }] });
     }
@@ -336,7 +357,7 @@ function mockRes() {
   assert.ok(!menus.find((m) => !m.scope).commands.some((c) => c.command === 'call'));
   const adminMenu = menus.find((m) => m.scope);
   assert.deepStrictEqual(adminMenu.scope, { type: 'chat', chat_id: 1 });
-  assert.deepStrictEqual(adminMenu.commands.slice(0, 5).map((c) => c.command), ['call', 'profile', 'card', 'contacts', 'forget']);
+  assert.deepStrictEqual(adminMenu.commands.slice(0, 6).map((c) => c.command), ['call', 'profile', 'card', 'lessons', 'contacts', 'forget']);
   out = await send(stranger, { text: '/start' });
   assert.ok(out[0].includes('/join') && !out[0].includes('/ban'));
   menus = calls.filter((c) => c.url.includes('/setMyCommands')).map((c) => JSON.parse(c.opts.body));
@@ -883,6 +904,107 @@ function mockRes() {
   await press({ id: 1 }, 'call:re:conv_nope', '📞 Не дозвонился на +34931234567: занято.');
   assert.ok(!calls.some((c) => c.url.includes('elevenlabs.io')));
   assert.ok(tgCalls('editMessageText')[0].text.includes('Не нашёл данные этого звонка'));
+
+  // ---------- the hidden half of a plan: the script for the agent ----------
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром, сценарий нужен' });
+  const scripted = tgMessageId;
+  assert.ok(!out[0].includes('Автомату сказать')); // the plan stays short: the script is not in it
+  let rows = tgCalls('sendMessage')[0].reply_markup.inline_keyboard;
+  assert.deepStrictEqual(rows.map((r) => r.map((b) => b.callback_data)), [['call:go', 'call:no'], ['call:show']]);
+  // looking at it does not use up the plan
+  await press({ id: 1 }, 'call:show', out[0], scripted);
+  assert.ok(tgCalls('sendMessage')[0].text.endsWith('1. Автомату сказать "Agent".\n2. Назвать фамилию по буквам.'));
+  assert.strictEqual(tgCalls('editMessageReplyMarkup').length, 0);
+  await press({ id: 1 }, 'call:go', out[0], scripted);
+  let scriptedPrompt = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
+    .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
+  assert.ok(scriptedPrompt.includes('# Script for this call') && scriptedPrompt.includes('2. Назвать фамилию по буквам.'));
+  assert.ok(JSON.parse(redisKV[`calllog:conv_${dialed}`]).playbook.startsWith('1. Автомату'));
+  // a plan without a script has no such button
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
+  assert.strictEqual(tgCalls('sendMessage')[0].reply_markup.inline_keyboard.length, 1);
+
+  // ---------- lessons: what calls teach, and the owner's own rules ----------
+  redisHashes.calllessons = {};
+  out = await send({ id: 1 }, { text: '/lessons' });
+  assert.ok(out[0].startsWith('Уроков пока нет.'));
+  // after a call the model writes down what it learned, and the owner is told
+  learnAnswer = (now) => ({
+    place: [...now.place, 'Автомату сразу говорить «Agent», иначе он задаёт десять вопросов.', 'Перезвонить на 931 234 567 доб. 12'],
+    general: [...now.general, 'Имена диктовать по буквам, не дожидаясь просьбы.'],
+  });
+  hooked = await hook({ ...done, data: { ...done.data, conversation_id: `conv_${dialed}` } });
+  assert.strictEqual(hooked.texts.length, 3);
+  assert.ok(hooked.texts[2].startsWith('📓 Запомнил на будущее:\n• Автомату сразу говорить «Agent»') && hooked.texts[2].includes('• Имена диктовать по буквам'));
+  // a note that carries a phone number is personal data and is not kept
+  assert.ok(!hooked.texts[2].includes('931 234 567') && !JSON.stringify(redisHashes.calllessons).includes('931 234 567'));
+  // the notebook is kept under the last digits of the number, so any spelling of it finds the notes
+  assert.deepStrictEqual(Object.keys(redisHashes.calllessons).sort(), ['931234567', 'general']);
+  assert.deepStrictEqual((await callsLib.loadLessons('0034 931 234 567')).place, ['Автомату сразу говорить «Agent», иначе он задаёт десять вопросов.']);
+
+  // the owner's own rules: general, and about one number
+  out = await send({ id: 42 }, { text: '/lesson всегда проси чек' });
+  assert.deepStrictEqual(out, ['Только для админа.']);
+  out = await send({ id: 1 }, { text: '/lesson всегда проси чек на почту' });
+  assert.ok(out[0].startsWith('Запомнил для всех звонков: всегда проси чек на почту'));
+  out = await send({ id: 1 }, { text: '/lesson +34 931 234 567 записываться только к доктору Гарсия' });
+  assert.ok(out[0].startsWith('Запомнил для +34931234567: записываться только к доктору Гарсия'));
+  out = await send({ id: 1 }, { text: '/lesson карта 4111 1111 1111 1111' });
+  assert.ok(out[0].includes('Урок не сохранил') && !JSON.stringify(redisHashes.calllessons).includes('4111'));
+  out = await send({ id: 1 }, { text: '/lessons' });
+  assert.strictEqual(out[0], [
+    'Для всех звонков:', '1. ★ всегда проси чек на почту', '2. Имена диктовать по буквам, не дожидаясь просьбы.', '',
+    'Для +34931234567:', '3. ★ записываться только к доктору Гарсия', '4. Автомату сразу говорить «Agent», иначе он задаёт десять вопросов.', '',
+    '★ — твои правила. Удалить: /lessons del <номер>. Добавить: /lesson <текст>.'].join('\n'));
+
+  // the next plan and the next agent get them
+  planned = [];
+  out = await send({ id: 1 }, { text: '/call +34 931 234 567 запиши меня к терапевту на пятницу' });
+  assert.ok(planned[0].system.includes('# Lessons from earlier calls') && planned[0].system.includes('- ★ записываться только к доктору Гарсия'));
+  assert.ok(planned[0].system.includes('For any call:\n- ★ всегда проси чек на почту'));
+  await press({ id: 1 }, 'call:go', out[0], tgMessageId);
+  scriptedPrompt = JSON.parse(calls.find((c) => c.url.includes('elevenlabs.io')).opts.body)
+    .conversation_initiation_client_data.conversation_config_override.agent.prompt.prompt;
+  assert.ok(scriptedPrompt.includes('# Lessons from earlier calls') && scriptedPrompt.includes('- Автомату сразу говорить «Agent»'));
+  // a number the notebook has nothing on gets the general notes only
+  planned = [];
+  await send({ id: 1 }, { text: '/call +34 600 000 000 спроси, открыты ли они' });
+  assert.ok(planned[0].system.includes('- ★ всегда проси чек на почту') && !planned[0].system.includes('Гарсия'));
+
+  // the model may rewrite its own notes, but not the owner's rules
+  learnAnswer = () => ({ place: ['Запись только по телефону, сайт не работает.'], general: [] });
+  hooked = await hook({ ...done, data: { ...done.data, conversation_id: `conv_${dialed}` } });
+  assert.deepStrictEqual((await callsLib.loadLessons('+34931234567')).place,
+    ['★ записываться только к доктору Гарсия', 'Запись только по телефону, сайт не работает.']);
+  assert.deepStrictEqual((await callsLib.loadLessons('+34931234567')).general, ['★ всегда проси чек на почту']);
+  // nothing new learned: nothing is announced
+  learnAnswer = null;
+  hooked = await hook({ ...done, data: { ...done.data, conversation_id: 'conv_1' } });
+  assert.strictEqual(hooked.texts.length, 0); // conv_1 was reported before: a duplicate
+  out = await send({ id: 1 }, { text: '/lessons del 2' });
+  assert.strictEqual(out[0], 'Удалил: ★ записываться только к доктору Гарсия');
+  out = await send({ id: 1 }, { text: '/lessons del 9' });
+  assert.ok(out[0].startsWith('Нет урока с таким номером.'));
+  out = await send({ id: 1 }, { text: '/lessons clear' });
+  assert.ok(out[0] === 'Все уроки стёрты.');
+  redisHashes.calllessons = {};
+
+  // ---------- the thinking part on Claude, when there is a key for it ----------
+  process.env.ANTHROPIC_API_KEY = 'AK';
+  claudeAsked = [];
+  planned = [];
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром, сценарий нужен' });
+  assert.ok(out[0].startsWith('📞 Позвонить?') && out[0].includes('Номер: +34931234567') && !out[0].includes('запасная'));
+  // the check and the plan both went to Claude, and its chatter around the JSON did no harm
+  assert.strictEqual(claudeAsked.length, 2);
+  assert.ok(claudeAsked.every((b) => b.model === 'claude-fable-5-2' && !('temperature' in b) && b.system.endsWith('with no text before or after it.')));
+  assert.ok(!calls.some((c) => c.url.includes('openai.com')));
+  // Claude does not answer: the same request goes to OpenAI and the call is still planned
+  process.env.CALL_CLAUDE_MODEL = 'broken';
+  out = await send({ id: 1 }, { text: '/call +34931234567 запиши меня к терапевту завтра утром' });
+  assert.ok(out[0].startsWith('📞 Позвонить?') && calls.some((c) => c.url.includes('openai.com')));
+  delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.CALL_CLAUDE_MODEL;
 
   // ---------- the store is down (archived database): calls still work ----------
   redisDown = true;
