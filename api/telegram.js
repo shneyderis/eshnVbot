@@ -525,6 +525,9 @@ const retryButtons = (data) => ({ inline_keyboard: [[
 async function dial(plan, chatId, message, finish, retryData) {
   const replyTo = message.reply_to_message && message.reply_to_message.message_id;
   const keepCard = plan.card && !plan.card.saved ? plan.card : null;
+  // The buttons are gone by now (that is the lock), and ElevenLabs answers only when the other
+  // side picks up or the attempt fails: without this line the plan would look dead while it rings.
+  await finish('⏳ Набираю номер…');
   try {
     const conversationId = await calls.startCall(plan, { chatId, replyTo });
     // If the call does not connect, the same card is needed for the retry (see redial).
