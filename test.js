@@ -666,6 +666,8 @@ function mockRes() {
   planned = [];
   out = await send({ id: 1 }, { text: '/call +34931234567 купи сыну абонемент' });
   assert.ok(planned[0].system.includes('# Saved payment card'));
+  // the planner is told what is on file with the card, so nobody asks for the cardholder's name
+  assert.ok(planned[0].system.includes("On file with it: the number, the expiry date, the security code, the cardholder's name, the billing address."));
   assert.ok(out[0].includes('Карта: •••• 4444, сохранённая (бот продиктует'));
   assert.ok(!calls.some((c) => /5555|12\/27|321/.test(String(c.opts.body))));
   assert.ok(!redisKV[`callcard:1:${tgMessageId}`]); // a saved card is never copied into the store
@@ -960,7 +962,7 @@ function mockRes() {
   // after a call the model writes down what it learned, and the owner is told
   learnAnswer = (now, asked) => ({
     // the reviewer sees the whole chain: the owner's words, the task and the script
-    analysis_ru: [asked.includes("Brief, in the person's words:") && asked.includes('Script the assistant had:\n1. Автомату')
+    analysis_ru: [asked.includes("Brief, in the person's words:") && asked.includes('Script the assistant had:\n1. Автомату') && asked.includes('The assistant represents: Eugene')
       ? 'Задание: не было данных провожающего, оператор спросил их, агенту нечего было сказать.' : 'нет цепочки'],
     place: [...now.place, 'Автомату сразу говорить «Agent», иначе он задаёт десять вопросов.', 'Перезвонить на 931 234 567 доб. 12'],
     general: [...now.general, 'Имена диктовать по буквам, не дожидаясь просьбы.'],
@@ -1027,10 +1029,12 @@ function mockRes() {
   learnAnswer = null;
   hooked = await hook({ ...done, data: { ...done.data, conversation_id: 'conv_1' } });
   assert.strictEqual(hooked.texts.length, 0); // conv_1 was reported before: a duplicate
-  out = await send({ id: 1 }, { text: '/lessons del 3' });
-  assert.strictEqual(out[0], 'Удалил: ★ записываться только к доктору Гарсия');
+  // several at once, by the numbers the list shows
+  out = await send({ id: 1 }, { text: '/lessons del 3, 1 9' });
+  assert.strictEqual(out[0], 'Удалил:\n• ★ всегда проси чек на почту\n• ★ записываться только к доктору Гарсия');
+  assert.deepStrictEqual((await callsLib.loadLessons('+34931234567')).place, ['Запись только по телефону, сайт не работает.']);
   out = await send({ id: 1 }, { text: '/lessons del 9' });
-  assert.ok(out[0].startsWith('Нет урока с таким номером.'));
+  assert.ok(out[0].startsWith('Нет уроков с такими номерами.'));
   out = await send({ id: 1 }, { text: '/lessons clear' });
   assert.ok(out[0] === 'Все уроки стёрты.');
   redisHashes.calllessons = {};
